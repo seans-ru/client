@@ -10,6 +10,7 @@ export const ROUTES = {
   history: "#/history",
   settings: "#/settings",
   account: "#/account",
+  admin: "#/admin",
   media: (id: string | number) => `#/media/${id}`,
   player: (fileId: string | number) => `#/player/${fileId}`,
   room: (code: string) => `#/room/${code}`,
@@ -102,4 +103,12 @@ export function matchPlayerRoute(hash: string): string | null {
  */
 export function isFullBleedRoute(hash: string): boolean {
   return matchPlayerRoute(hash) !== null || matchRoomRoute(hash) !== null;
+}
+
+/** True when the user is permitted to view the given route (`#/admin` requires `is_admin`). */
+export function canAccessAdminRoute(
+  route: string,
+  isAdmin: boolean | undefined,
+): boolean {
+  return route !== ROUTES.admin || isAdmin === true;
 }
