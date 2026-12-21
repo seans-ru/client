@@ -42,6 +42,8 @@ export type PlaybackAudioFlag =
   | "dual_audio"
   | (string & {});
 
+export type PlaybackTrackFormat = "ass" | "ssa" | "srt" | "vtt" | "sup" | (string & {});
+
 export type PlaybackAudioTrack = {
   id: ApiId;
   /** BCP-47-ish language tag (`ru`, `en`, …). */
@@ -57,6 +59,12 @@ export type PlaybackAudioTrack = {
   url?: string;
   /** Container track index when `embedded` (used to switch inside mpv). */
   track_index?: number;
+  /** Explicit mpv track id hint when known from the backend manifest. */
+  mpv_track_id?: number;
+  /** HLS `#EXT-X-MEDIA` track id / slug. */
+  hls_track_id?: string;
+  /** External file format (`ac3`, `m4a`, `aac`, …). */
+  format?: PlaybackTrackFormat;
   /** Library file id for external tracks. */
   task_file_id?: string;
 };
@@ -66,8 +74,48 @@ export type PlaybackSubtitleTrack = {
   language: string;
   embedded: boolean;
   title?: string;
+  /** Backend-composed display label (`Русские (полные)`). */
+  label?: string;
   url?: string;
   track_index?: number;
+  mpv_track_id?: number;
+  hls_track_id?: string;
+  format?: PlaybackTrackFormat;
+  is_forced?: boolean;
+};
+
+export type PlaybackHlsVariant = {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  bandwidth: number;
+  codecs?: string;
+  default?: boolean;
+};
+
+export type PlaybackScrubAtlas = {
+  index: number;
+  url: string;
+};
+
+export type PlaybackScrubPreview = {
+  version: number;
+  tile_width: number;
+  tile_height: number;
+  cols: number;
+  rows: number;
+  interval_sec: number;
+  count: number;
+  atlases: PlaybackScrubAtlas[];
+};
+
+export type PlaybackHls = {
+  asset_id: string;
+  master_url: string;
+  format: "hls";
+  token_expires_in?: number;
+  variants: PlaybackHlsVariant[];
 };
 
 /** One downloadable byte slice of the virtual file (S3 object). */
@@ -106,6 +154,11 @@ export type PlaybackEpisode = {
   /** Multi-episode packs (`episode_end > episode`). 0 / missing = single. */
   episode_end?: number;
   title?: string;
+  still_url?: string | null;
+  duration_ms?: number | null;
+  source_id?: string;
+  /** True when HLS assets exist for this episode. */
+  has_hls?: boolean;
   /** False while the primary video is not yet prepared — hide/disable Play. */
   has_primary_video: boolean;
   /** Per-episode audio override (falls back to top-level `audio_tracks`). */
@@ -130,10 +183,16 @@ export type PlaybackCatalog = {
 /** Full `GET /api/media/{id}/playback` response (seans API shape). */
 export type PlaybackResponse = {
   media_id: ApiId;
+  /** Stable HLS asset/source id (`asset_id` / `source_id`). */
+  source_id?: string;
+  /** Stable HLS asset id for token refresh. */
+  asset_id?: string | null;
+  /** Delivery mode reported by the API (`"hls"` | `"legacy"`). */
+  mode?: "hls" | "legacy";
   /** Task / library file id of the current playable unit (`video.task_file_id`). */
   file_id: ApiId;
   /** Series episode id (backend `episode_id`). */
-  episode_id?: string;
+  episode_id?: string | null;
   title?: string;
   /** `movie` | `series` (backend `kind`). */
   kind?: string;
@@ -142,6 +201,8 @@ export type PlaybackResponse = {
   episode_end?: number | null;
   duration_ms?: number | null;
   video: PlaybackVideo;
+  hls?: PlaybackHls | null;
+  scrub_preview?: PlaybackScrubPreview | null;
   audio_tracks: PlaybackAudioTrack[];
   subtitle_tracks: PlaybackSubtitleTrack[];
   /**
@@ -222,6 +283,12 @@ export function normalizePlaybackAudioTrack(raw: unknown): PlaybackAudioTrack {
   if (url !== undefined) track.url = url;
   const idx = optNum(r.track_index ?? r.index);
   if (idx !== undefined) track.track_index = idx;
+  const mpvId = optNum(r.mpv_track_id);
+  if (mpvId !== undefined) track.mpv_track_id = mpvId;
+  const hlsId = strOrNull(r.hls_track_id ?? r.slug);
+  if (hlsId !== undefined) track.hls_track_id = hlsId;
+  const format = strOrNull(r.format);
+  if (format !== undefined) track.format = format.toLowerCase();
   const taskFileId = strOrNull(r.task_file_id);
   if (taskFileId !== undefined) track.task_file_id = taskFileId;
   return track;
@@ -232,17 +299,96 @@ export function normalizePlaybackSubtitleTrack(
 ): PlaybackSubtitleTrack {
   const r = asRaw(raw);
   const track: PlaybackSubtitleTrack = {
-    id: id(r.id),
-    language: str(r.language).toLowerCase(),
+    id: id(r.id ?? r.slug),
+    language: str(r.language ?? r.lang).toLowerCase(),
     embedded: r.embedded === undefined ? true : bool(r.embedded, true),
   };
   const title = strOrNull(r.title);
   if (title !== undefined) track.title = title;
-  const url = strOrNull(r.url);
+  const label = strOrNull(r.label);
+  if (label !== undefined) track.label = label;
+  const url = strOrNull(r.url ?? r.ass_url ?? r.srt_url ?? r.vtt_url);
   if (url !== undefined) track.url = url;
   const idx = optNum(r.track_index ?? r.index);
   if (idx !== undefined) track.track_index = idx;
+  const mpvId = optNum(r.mpv_track_id);
+  if (mpvId !== undefined) track.mpv_track_id = mpvId;
+  const hlsId = strOrNull(r.hls_track_id ?? r.slug);
+  if (hlsId !== undefined) track.hls_track_id = hlsId;
+  const format = strOrNull(r.format);
+  if (format !== undefined) track.format = format.toLowerCase();
+  if (r.is_forced !== undefined) track.is_forced = bool(r.is_forced, false);
   return track;
+}
+
+export function normalizePlaybackHlsVariant(raw: unknown): PlaybackHlsVariant {
+  const r = asRaw(raw);
+  const height = num(r.height);
+  const width = num(r.width);
+  const idStr = str(r.id ?? r.name) || (height > 0 ? `${height}p` : "default");
+  const label = str(r.label ?? r.name) || idStr;
+  const variant: PlaybackHlsVariant = {
+    id: idStr,
+    label,
+    width,
+    height,
+    bandwidth: num(r.bandwidth),
+  };
+  const codecs = strOrNull(r.codecs);
+  if (codecs !== undefined) variant.codecs = codecs;
+  if (r.default !== undefined) variant.default = bool(r.default, false);
+  return variant;
+}
+
+export function normalizePlaybackHls(raw: unknown): PlaybackHls | null {
+  if (raw === null || raw === undefined) return null;
+  const r = asRaw(raw);
+  const masterUrl = str(r.master_url ?? r.url).trim();
+  if (!masterUrl) return null;
+  const hls: PlaybackHls = {
+    asset_id: str(r.asset_id ?? r.assetId ?? r.id),
+    master_url: masterUrl,
+    format: "hls",
+    variants: Array.isArray(r.variants)
+      ? r.variants.map(normalizePlaybackHlsVariant)
+      : [],
+  };
+  const expires = optNum(r.token_expires_in ?? r.expires_in);
+  if (expires !== undefined) hls.token_expires_in = expires;
+  return hls;
+}
+
+export function normalizePlaybackScrubPreview(
+  raw: unknown,
+): PlaybackScrubPreview | null {
+  if (raw === null || raw === undefined) return null;
+  const r = asRaw(raw);
+  const rawAtlases = Array.isArray(r.atlases) ? r.atlases : [];
+  const atlases: PlaybackScrubAtlas[] = [];
+  for (let i = 0; i < rawAtlases.length; i += 1) {
+    const entry = asRaw(rawAtlases[i]);
+    const url = str(entry.url).trim();
+    if (!url) continue;
+    atlases.push({ index: optNum(entry.index) ?? i, url });
+  }
+  if (atlases.length === 0) return null;
+  atlases.sort((a, b) => a.index - b.index);
+  const tileWidth = Math.max(1, Math.trunc(num(r.tile_width) || 320));
+  const tileHeight = Math.max(1, Math.trunc(num(r.tile_height) || 180));
+  const cols = Math.max(1, Math.trunc(num(r.cols ?? r.columns) || 5));
+  const rows = Math.max(1, Math.trunc(num(r.rows) || 5));
+  const intervalSec = Math.max(0.1, num(r.interval_sec) || 10);
+  const count = Math.max(1, Math.trunc(num(r.count ?? r.thumb_count) || atlases.length * cols * rows));
+  return {
+    version: Math.max(1, Math.trunc(num(r.version) || 1)),
+    tile_width: tileWidth,
+    tile_height: tileHeight,
+    cols,
+    rows,
+    interval_sec: intervalSec,
+    count,
+    atlases,
+  };
 }
 
 export function normalizePlaybackSegment(raw: unknown): PlaybackSegment {
@@ -304,19 +450,28 @@ export function normalizePlaybackVideo(raw: unknown): PlaybackVideo {
 export function normalizePlaybackEpisode(raw: unknown): PlaybackEpisode {
   const r = asRaw(raw);
   const episode: PlaybackEpisode = {
-    id: id(r.id ?? r.task_file_id ?? r.file_id),
+    id: id(r.id ?? r.episode_id ?? r.task_file_id ?? r.file_id),
     season: num(r.season),
     episode: num(r.episode),
     has_primary_video:
       r.has_primary_video !== undefined
         ? bool(r.has_primary_video, true)
-        : // Missing flag: treat as playable unless explicitly a placeholder.
-          str(r.status).toLowerCase() !== "pending",
+        : r.has_hls !== undefined
+          ? bool(r.has_hls, false)
+          : // Missing flag: treat as playable unless explicitly a placeholder.
+            str(r.status).toLowerCase() !== "pending",
   };
   const episodeEnd = optNum(r.episode_end ?? r.episodeEnd);
   if (episodeEnd !== undefined) episode.episode_end = episodeEnd;
   const title = strOrNull(r.title);
   if (title !== undefined) episode.title = title;
+  const stillUrl = strOrNull(r.still_url);
+  if (stillUrl !== undefined) episode.still_url = stillUrl;
+  const durationMs = optNum(r.duration_ms ?? r.durationMs);
+  if (durationMs !== undefined) episode.duration_ms = durationMs;
+  const sourceId = strOrNull(r.source_id);
+  if (sourceId !== undefined) episode.source_id = sourceId;
+  if (r.has_hls !== undefined) episode.has_hls = bool(r.has_hls, false);
   if (Array.isArray(r.audio_tracks)) {
     episode.audio_tracks = r.audio_tracks.map(normalizePlaybackAudioTrack);
   }
@@ -388,6 +543,21 @@ export function normalizePlayback(raw: unknown): PlaybackResponse {
 
   const episodeId = strOrNull(r.episode_id ?? r.episodeId);
   if (episodeId !== undefined) response.episode_id = episodeId;
+  const sourceId = strOrNull(r.source_id ?? r.sourceId ?? r.asset_id ?? r.assetId);
+  if (sourceId !== undefined) response.source_id = sourceId;
+  const assetId = strOrNull(r.asset_id ?? r.assetId);
+  if (assetId !== undefined) response.asset_id = assetId;
+  const modeRaw = strOrNull(r.mode)?.toLowerCase();
+  if (modeRaw === "hls" || modeRaw === "legacy") response.mode = modeRaw;
+  const hls = normalizePlaybackHls(r.hls);
+  if (hls) {
+    response.hls = hls;
+    if (!response.asset_id && hls.asset_id) response.asset_id = hls.asset_id;
+    if (!response.source_id && hls.asset_id) response.source_id = hls.asset_id;
+    if (!response.mode) response.mode = "hls";
+  }
+  const scrubPreview = normalizePlaybackScrubPreview(r.scrub_preview ?? r.scrubPreview);
+  if (scrubPreview) response.scrub_preview = scrubPreview;
   const title = strOrNull(r.title);
   if (title !== undefined) response.title = title;
   const kind = strOrNull(r.kind);

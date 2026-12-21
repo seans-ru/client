@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
+import { CatalogScreen } from "./screens/CatalogScreen";
 import { HomeScreen } from "./screens/HomeScreen";
 import { LibraryScreen } from "./screens/LibraryScreen";
 import { LoginScreen } from "./screens/LoginScreen";
@@ -11,8 +12,8 @@ import { parseDeepLink } from "./lib/deepLink";
 import {
   getCurrentHashRoute,
   matchMediaRoute,
-  matchPlayerRoute,
   matchRoomRoute,
+  parsePlayerRoute,
   resolveLegacyRoute,
   resolveRoute,
   ROUTES,
@@ -73,9 +74,17 @@ function renderScreen(route: string): ReactNode {
   const mediaId = matchMediaRoute(route);
   if (mediaId) return <MediaScreen id={mediaId} />;
 
-  const fileId = matchPlayerRoute(route);
-  if (fileId) return <PlayerScreen fileId={fileId} />;
+  const playerRoute = parsePlayerRoute(route);
+  if (playerRoute) {
+    return (
+      <PlayerScreen
+        fileId={playerRoute.id}
+        routeKind={playerRoute.kind}
+      />
+    );
+  }
 
+  if (route === ROUTES.catalog) return <CatalogScreen />;
   if (route === ROUTES.library) return <LibraryScreen />;
   if (route === ROUTES.settings) return <SettingsScreen />;
 

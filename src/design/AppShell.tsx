@@ -14,6 +14,7 @@ type NavItem = { href: string; label: string };
 
 export const NAV_ITEMS: readonly NavItem[] = [
   { href: ROUTES.home, label: "Главная" },
+  { href: ROUTES.catalog, label: "Каталог" },
   { href: ROUTES.library, label: "Библиотека" },
   { href: ROUTES.settings, label: "Настройки" },
 ];

@@ -1,19 +1,37 @@
 /**
- * Media detail view (M4 + M5): poster, metadata, KP rating, releases,
- * reviews + review form.
+ * Media detail view (M4 + M5 + issue #89 Common Catalog):
+ * poster, metadata, KP rating, HLS/episode play & watch-party actions,
+ * torrent releases, reviews + review form.
  */
 
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { createRoom, fetchMediaEpisodes, fetchPlayback } from "../../api/endpoints";
+import type { PlaybackEpisode } from "../../api/playback";
 import type { ApiId, MediaDetail, ReviewResponse } from "../../api/types";
 import {
+  Badge,
+  Button,
   EmptyState,
   ErrorState,
   PosterCard,
   RatingStars,
   Spinner,
 } from "../../design/primitives";
+import {
+  formatEpisodePickerLabel,
+  groupEpisodesBySeason,
+  mediaEpisodesToCatalog,
+} from "../player/episodeHelpers";
+import { openPlayerTarget } from "../player/playerNav";
 import { ReleaseList, useMediaReleases } from "../releases";
 import { ReviewForm, ReviewList } from "../reviews";
 import { useMediaDetail } from "./useMediaDetail";
+
+function navigate(hash: string): void {
+  if (window.location.hash !== hash) {
+    window.location.hash = hash;
+  }
+}
 
 function formatUpdatedAt(iso: string): string {
   if (!iso) return "—";
@@ -84,6 +102,147 @@ export function MediaDetailPanel({
 
   const releasesState = useMediaReleases(mediaId);
 
+  const [episodes, setEpisodes] = useState<PlaybackEpisode[]>([]);
+  const [playbackReady, setPlaybackReady] = useState<{
+    ready: boolean;
+    hls: boolean;
+    quality: string | null;
+    hasPreview: boolean;
+    episodeId: string | null;
+    sourceId: string | null;
+    videoUrl: string | null;
+    legacyFileId: ApiId | null;
+  } | null>(null);
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [roomError, setRoomError] = useState<string | null>(null);
+
+  // Best-effort HLS/episode readiness lookup for Common Catalog & watch-parties.
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    void (async () => {
+      const [epRes, pbRes] = await Promise.allSettled([
+        fetchMediaEpisodes(mediaId, { signal: controller.signal }),
+        fetchPlayback(mediaId, { signal: controller.signal }),
+      ]);
+      if (cancelled || controller.signal.aborted) return;
+      if (epRes.status === "fulfilled") {
+        const catalog = mediaEpisodesToCatalog(epRes.value);
+        const list = catalog?.groups?.flatMap((g) => g.episodes) ?? catalog?.files ?? [];
+        setEpisodes(list);
+      } else {
+        setEpisodes([]);
+      }
+      if (pbRes.status === "fulfilled" && pbRes.value) {
+        const pb = pbRes.value;
+        const isHls = Boolean(pb.hls?.master_url);
+        const ready = isHls || Boolean(pb.video.url) || Boolean(pb.stream?.complete);
+        const bestVariant = pb.hls?.variants?.slice().sort((a, b) => b.height - a.height)[0];
+        setPlaybackReady({
+          ready,
+          hls: isHls,
+          quality: bestVariant?.label ?? null,
+          hasPreview: Boolean(pb.scrub_preview?.atlases?.length),
+          episodeId: pb.episode_id ?? null,
+          sourceId: pb.source_id ?? pb.asset_id ?? pb.hls?.asset_id ?? null,
+          videoUrl: pb.video.url ?? null,
+          legacyFileId: pb.file_id || null,
+        });
+      } else {
+        setPlaybackReady(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [mediaId]);
+
+  const seasonGroups = useMemo(() => groupEpisodesBySeason(episodes), [episodes]);
+
+  const handlePlayEpisode = useCallback(
+    (episode: PlaybackEpisode) => {
+      if (!episode.has_primary_video) return;
+      openPlayerTarget({
+        mediaId,
+        episodeId: String(episode.id),
+        season: episode.season,
+        episode: episode.episode,
+      });
+    },
+    [mediaId],
+  );
+
+  const handleCreateRoomForEpisode = useCallback(
+    (episode: PlaybackEpisode) => {
+      if (!episode.has_primary_video) return;
+      setCreatingRoom(true);
+      setRoomError(null);
+      void (async () => {
+        try {
+          const room = await createRoom({ episodeId: String(episode.id) });
+          navigate(`#/room/${room.code}`);
+        } catch (cause) {
+          setRoomError(
+            cause instanceof Error ? cause.message : "Не удалось создать комнату",
+          );
+        } finally {
+          setCreatingRoom(false);
+        }
+      })();
+    },
+    [],
+  );
+
+  const handlePlayPrimary = useCallback(() => {
+    if (!playbackReady?.ready) return;
+    const firstEp = episodes.find((ep) => ep.has_primary_video);
+    if (playbackReady.episodeId || firstEp) {
+      openPlayerTarget({
+        mediaId,
+        episodeId: playbackReady.episodeId ?? String(firstEp!.id),
+        season: firstEp?.season ?? null,
+        episode: firstEp?.episode ?? null,
+      });
+      return;
+    }
+    if (playbackReady.sourceId) {
+      openPlayerTarget({
+        mediaId,
+        sourceId: playbackReady.sourceId,
+        legacyFileId: playbackReady.videoUrl ? null : playbackReady.legacyFileId,
+      });
+    }
+  }, [episodes, mediaId, playbackReady]);
+
+  const handleCreatePrimaryRoom = useCallback(() => {
+    if (!playbackReady?.ready) return;
+    setCreatingRoom(true);
+    setRoomError(null);
+    const episodeId = playbackReady.episodeId;
+    const sourceId = playbackReady.sourceId;
+    const legacyFileId =
+      !episodeId && playbackReady.videoUrl ? playbackReady.legacyFileId : null;
+    void (async () => {
+      try {
+        const room = await createRoom(
+          episodeId
+            ? { episodeId }
+            : legacyFileId
+              ? legacyFileId
+              : { sourceId },
+        );
+        navigate(`#/room/${room.code}`);
+      } catch (cause) {
+        setRoomError(
+          cause instanceof Error ? cause.message : "Не удалось создать комнату",
+        );
+      } finally {
+        setCreatingRoom(false);
+      }
+    })();
+  }, [playbackReady]);
+
   const handleSubmitted = (_review: ReviewResponse) => {
     refresh();
   };
@@ -114,6 +273,82 @@ export function MediaDetailPanel({
   return (
     <div className="media-panel">
       <MediaOverview detail={detail} />
+
+      {playbackReady?.ready ? (
+        <section className="media-watch-bar" aria-label="Воспроизведение">
+          <div className="media-watch-badges">
+            <Badge tone="accent">{playbackReady.hls ? "HLS готов" : "Готово"}</Badge>
+            {playbackReady.quality ? (
+              <Badge tone="accent">{playbackReady.quality}</Badge>
+            ) : null}
+            {playbackReady.hasPreview ? <Badge tone="accent">Превью</Badge> : null}
+          </div>
+          <div className="media-watch-actions">
+            <Button variant="primary" onClick={handlePlayPrimary}>
+              Смотреть
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={creatingRoom}
+              onClick={handleCreatePrimaryRoom}
+            >
+              {creatingRoom ? "Создание…" : "Создать комнату"}
+            </Button>
+          </div>
+          {roomError ? (
+            <p className="task-error" role="alert">
+              {roomError}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+
+      {seasonGroups.length > 0 ? (
+        <section className="media-episodes" aria-label="Серии">
+          <h3>Серии</h3>
+          {seasonGroups.map((group) => (
+            <div key={group.season} className="media-episodes-season">
+              {group.season > 0 ? (
+                <h4 className="media-episodes-season-title">
+                  {`Сезон ${group.season}`}
+                </h4>
+              ) : null}
+              <ul className="media-episodes-list">
+                {group.episodes.map((ep) => (
+                  <li key={String(ep.id)} className="media-episode-row">
+                    <span className="media-episode-label">
+                      {formatEpisodePickerLabel(ep)}
+                    </span>
+                    <div className="media-episode-actions">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={!ep.has_primary_video}
+                        onClick={() => handlePlayEpisode(ep)}
+                      >
+                        Смотреть
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!ep.has_primary_video || creatingRoom}
+                        onClick={() => handleCreateRoomForEpisode(ep)}
+                      >
+                        Комната
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+          {roomError && !playbackReady?.ready ? (
+            <p className="task-error" role="alert">
+              {roomError}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       <section className="media-releases" aria-label="Релизы">
         <h3>Релизы</h3>
