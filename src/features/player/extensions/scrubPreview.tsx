@@ -1,19 +1,19 @@
 /**
- * Scrub preview extension (issue #17, recipe §S2.10 in
- * docs/compose/spec/player-extensibility.md).
+ * Scrub preview extension (issue #17 + issue #89 server sprite atlas).
  *
- * Thumbnail + timecode tooltip over the seek bar on hover / drag — the
- * Netflix-style scrub «wow». Frames are sampled from the `ctx.frames` tap
- * while watching (в‰Ґ one frame per `captureStepSec`, в‰¤ MAX per file), cached
- * per file in `ctx.storage` (`seans.player.ext.scrub-preview.frames.*`) with a
- * size cap, and looked up nearest-to-cursor on hover. Until a frame is cached
- * (or for unwatched stretches) the tooltip shows the timecode only — never an
- * error. The tooltip is driven through refs (no React re-render per pointer
- * move) so scrubbing never blocks the UI.
+ * Thumbnail + timecode tooltip over the seek bar on hover / drag:
+ * - When `playback.scrub_preview` provides server sprite atlases, tiles are
+ *   rendered via CSS `backgroundPosition` with lazy prefetch (`AtlasImageCache`)
+ *   and local `ctx.frames` capture is completely disabled (zero CPU/storage
+ *   overhead). Expired presigned atlas URLs dispatch `seans:scrub-atlas-expired`
+ *   so `PlayerScreen` refreshes `playback.scrub_preview` transparently.
+ * - When no server atlas is available (legacy VOD), falls back to the local
+ *   `ctx.frames` capture cache with read-through migration across legacy keys.
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
+import type { PlaybackScrubPreview } from "../../../api/playback";
 import { formatTime } from "../playerHelpers";
 import type {
   ExtensionStorage,
@@ -21,15 +21,19 @@ import type {
   PlayerExtension,
   Unsubscribe,
 } from "./types";
-import { currentMediaKey } from "./fileKey";
+import { currentMediaKey, readThroughStorage } from "./fileKey";
 import {
   addPreviewFrame,
   captureStepSec,
   nearestPreview,
   parsePreviewCache,
+  resolveAtlasTile,
+  resolveScrubPreviewMode,
   serializePreviewCache,
+  shouldCaptureLocalPreview,
   MAX_CACHE_BYTES,
   MAX_PREVIEW_FRAMES,
+  type AtlasTile,
   type PreviewFrame,
 } from "./scrubPreviewPolicy";
 import "./scrubPreview.css";
@@ -38,8 +42,12 @@ import "./markers.css";
 const ENABLED_KEY = "enabled";
 /** Persist cadence: every N captured frames (plus dispose / file close). */
 const PERSIST_EVERY = 8;
-/** Frame-tap sampling rate: buckets are в‰Ґ5 s wide, 2 fps is plenty. */
+/** Frame-tap sampling rate: buckets are >=5 s wide, 2 fps is plenty. */
 const CAPTURE_MAX_FPS = 2;
+/** Debounce window when notifying the player to refresh expired atlas URLs. */
+const ATLAS_EXPIRED_DEBOUNCE_MS = 3000;
+
+export const SCRUB_ATLAS_EXPIRED_EVENT = "seans:scrub-atlas-expired";
 
 /**
  * Encode a stride-sampled frame into a small PNG data URL. Returns null when
@@ -69,6 +77,64 @@ export function frameSampleToDataUrl(sample: FrameSample): string | null {
     return canvas.toDataURL("image/png");
   } catch {
     return null;
+  }
+}
+
+type AtlasCacheEntry = {
+  status: "loading" | "ready" | "error";
+  url: string;
+  img: HTMLImageElement;
+};
+
+/** Lazy image cache for server-provided scrub sprite atlases. */
+class AtlasImageCache {
+  private entries = new Map<number, AtlasCacheEntry>();
+  private lastExpiredNotify = 0;
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  getStatus(atlasIdx: number, url: string): "idle" | "loading" | "ready" | "error" {
+    const existing = this.entries.get(atlasIdx);
+    if (!existing || existing.url !== url) return "idle";
+    return existing.status;
+  }
+
+  ensureLoaded(atlasIdx: number, url: string, onReady?: () => void): "loading" | "ready" | "error" {
+    const existing = this.entries.get(atlasIdx);
+    if (existing && existing.url === url) {
+      if (existing.status === "ready") return "ready";
+      if (existing.status === "loading") return "loading";
+      // Keep error state until atlas URLs are refreshed via `clear()`.
+      return "error";
+    }
+    if (typeof Image === "undefined") return "error";
+    const img = new Image();
+    const entry: AtlasCacheEntry = { status: "loading", url, img };
+    this.entries.set(atlasIdx, entry);
+    img.decoding = "async";
+    img.onload = () => {
+      if (this.entries.get(atlasIdx) === entry) {
+        entry.status = "ready";
+        onReady?.();
+      }
+    };
+    img.onerror = () => {
+      if (this.entries.get(atlasIdx) === entry) {
+        entry.status = "error";
+        const now = Date.now();
+        if (now - this.lastExpiredNotify >= ATLAS_EXPIRED_DEBOUNCE_MS) {
+          this.lastExpiredNotify = now;
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent(SCRUB_ATLAS_EXPIRED_EVENT));
+          }
+        }
+        onReady?.();
+      }
+    };
+    img.src = url;
+    return "loading";
   }
 }
 
@@ -108,11 +174,13 @@ type PreviewSession = {
   durationSec: number;
   frames: PreviewFrame[];
   sincePersist: number;
-  /** Cache version counter — bumped when frames[] changes (settings UI). */
+  /** Active server-provided sprite atlas (null → local capture fallback). */
+  scrubPreview: PlaybackScrubPreview | null;
+  atlasCache: AtlasImageCache;
+  /** Cache version counter — bumped when frames[] or scrubPreview changes. */
   version: number;
   subscribe(cb: () => void): Unsubscribe;
   notify(): void;
-  /** Current nearest frame for `tSec` (null → timecode-only). */
   nearest(tSec: number): PreviewFrame | null;
   capture(sample: FrameSample): void;
   persist(): void;
@@ -128,6 +196,8 @@ function createSession(storage: ExtensionStorage): PreviewSession {
     durationSec: 0,
     frames: [],
     sincePersist: 0,
+    scrubPreview: null,
+    atlasCache: new AtlasImageCache(),
     version: 0,
     subscribe(cb) {
       listeners.add(cb);
@@ -143,9 +213,9 @@ function createSession(storage: ExtensionStorage): PreviewSession {
       return nearestPreview(session.frames, tSec);
     },
     capture(sample) {
+      if (!shouldCaptureLocalPreview(session.scrubPreview != null)) return;
       if (!session.toggle.get()) return;
       const stepSec = captureStepSec(session.durationSec);
-      // Position fallback when the wire pts is missing: live playback start.
       const tSec = Number.isFinite(sample.pts) && sample.pts > 0 ? sample.pts : 0;
       const dataUrl = frameSampleToDataUrl(sample);
       if (!dataUrl) return;
@@ -204,46 +274,114 @@ function ScrubPreviewTooltip({
 }): ReactElement | null {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const spriteRef = useRef<HTMLDivElement | null>(null);
   const timeRef = useRef<HTMLSpanElement | null>(null);
   const hoverRef = useRef<HoverInfo>({ visible: false, left: 0, tSec: 0 });
   const scrubbingRef = useRef(false);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFrameT = useRef<number | null>(null);
+  const lastTileKey = useRef<string | null>(null);
   const enabled = useSyncExternalStore(
     session.toggle.subscribe,
     session.toggle.get,
     session.toggle.get,
   );
+  // Re-bind apply callback whenever scrubPreview or frames version updates.
+  const version = useSyncExternalStore(session.subscribe, () => session.version);
+  const applyRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    if (!enabled) return;
+    const root = rootRef.current;
+    if (!root) return;
+    const hover = hoverRef.current;
+    root.style.display = hover.visible ? "flex" : "none";
+    if (!hover.visible) {
+      lastTileKey.current = null;
+      lastFrameT.current = null;
+      return;
+    }
+    root.style.left = `${Math.round(hover.left)}px`;
+    if (timeRef.current) {
+      timeRef.current.textContent = formatTime(hover.tSec);
+    }
 
-    const apply = () => {
-      const root = rootRef.current;
-      if (!root) return;
-      const hover = hoverRef.current;
-      root.style.display = hover.visible ? "flex" : "none";
-      if (!hover.visible) return;
-      root.style.left = `${Math.round(hover.left)}px`;
-      if (timeRef.current) {
-        timeRef.current.textContent = formatTime(hover.tSec);
+    const sprite = spriteRef.current;
+    const img = imgRef.current;
+    const atlas = session.scrubPreview;
+
+    if (atlas && sprite) {
+      const tile: AtlasTile | null = resolveAtlasTile(atlas, hover.tSec);
+      if (tile) {
+        // Eagerly load active atlas and idle-prefetch next atlas.
+        const status = session.atlasCache.ensureLoaded(tile.atlasIdx, tile.url, () => {
+          applyRef.current();
+        });
+        const nextAtlas = atlas.atlases.find((a) => a.index === tile.atlasIdx + 1);
+        if (nextAtlas) {
+          session.atlasCache.ensureLoaded(nextAtlas.index, nextAtlas.url);
+        }
+        if (status === "ready") {
+          if (img) img.style.display = "none";
+          sprite.style.display = "block";
+          const tileKey = `${tile.url}#${tile.tileIdx}`;
+          if (lastTileKey.current !== tileKey) {
+            lastTileKey.current = tileKey;
+            sprite.style.width = `${tile.tileWidth}px`;
+            sprite.style.height = `${tile.tileHeight}px`;
+            sprite.style.backgroundImage = `url("${tile.url}")`;
+            sprite.style.backgroundSize = `${tile.atlasWidth}px ${tile.atlasHeight}px`;
+            sprite.style.backgroundPosition = `${tile.offsetX}px ${tile.offsetY}px`;
+          }
+          return;
+        }
       }
-      const img = imgRef.current;
+      // Atlas is still loading or errored — hide sprite and show timecode/local fallback.
+      sprite.style.display = "none";
+      lastTileKey.current = null;
       if (img) {
-        const frame = session.nearest(hover.tSec);
-        const t = frame ? frame.tSec : null;
+        const fallback = session.nearest(hover.tSec);
+        const t = fallback ? fallback.tSec : null;
         if (t !== lastFrameT.current) {
           lastFrameT.current = t;
-          if (frame) {
-            img.src = frame.dataUrl;
+          if (fallback) {
+            img.src = fallback.dataUrl;
             img.style.display = "block";
           } else {
             img.removeAttribute("src");
             img.style.display = "none";
           }
+        } else if (!fallback) {
+          img.style.display = "none";
         }
       }
-    };
+      return;
+    }
+
+    // No server atlas — local cached frame fallback.
+    if (sprite) {
+      sprite.style.display = "none";
+      lastTileKey.current = null;
+    }
+    if (img) {
+      const frame = session.nearest(hover.tSec);
+      const t = frame ? frame.tSec : null;
+      if (t !== lastFrameT.current) {
+        lastFrameT.current = t;
+        if (frame) {
+          img.src = frame.dataUrl;
+          img.style.display = "block";
+        } else {
+          img.removeAttribute("src");
+          img.style.display = "none";
+        }
+      }
+    }
+  }, [session, version]);
+
+  useEffect(() => {
+    if (!enabled) return;
+
+    const apply = () => applyRef.current();
 
     const scheduleHide = () => {
       if (hideTimer.current) clearTimeout(hideTimer.current);
@@ -292,12 +430,9 @@ function ScrubPreviewTooltip({
         tSec: ratio * duration,
       };
       const prev = hoverRef.current;
-      // Skip identical frames of work while the pointer hovers in place.
-      if (
-        prev.visible === next.visible &&
-        Math.abs(prev.left - next.left) < 1 &&
-        Math.abs(prev.tSec - next.tSec) < 0.4
-      ) {
+      const samePos = prev.visible === next.visible && Math.abs(prev.left - next.left) < 1;
+      const sameSec = Math.abs(prev.tSec - next.tSec) < 0.4;
+      if (samePos && sameSec) {
         return;
       }
       hoverRef.current = next;
@@ -338,6 +473,7 @@ function ScrubPreviewTooltip({
   if (!enabled) return null;
   return (
     <div className="player-scrub-preview" ref={rootRef} style={{ display: "none" }}>
+      <div className="player-scrub-preview-sprite" ref={spriteRef} aria-hidden="true" />
       <img className="player-scrub-preview-img" ref={imgRef} alt="" />
       <span className="player-scrub-preview-time" ref={timeRef}>
         0:00
@@ -359,6 +495,8 @@ function ScrubPreviewRow({
     session.toggle.get,
   );
   const version = useSyncExternalStore(session.subscribe, () => session.version);
+  const mode = resolveScrubPreviewMode(session.scrubPreview);
+  const atlasCount = session.scrubPreview?.count ?? 0;
   const count = session.frames.length;
   return (
     <section>
@@ -373,21 +511,25 @@ function ScrubPreviewRow({
         >
           {enabled ? "Включено" : "Выключено"}
         </button>
-        <button
-          type="button"
-          role="menuitem"
-          className="player-menu-item"
-          onClick={() => session.clear()}
-          disabled={count === 0}
-          title="Очистить сохранённые кадры этого файла"
-        >
-          {`Очистить кэш (${count} кадр.)`}
-        </button>
+        {mode === "local" ? (
+          <button
+            type="button"
+            role="menuitem"
+            className="player-menu-item"
+            onClick={() => session.clear()}
+            disabled={count === 0}
+            title="Очистить сохранённые кадры этого файла"
+          >
+            {`Очистить кэш (${count} кадр.)`}
+          </button>
+        ) : null}
       </div>
       <p className="player-menu-empty" key={version}>
-        {count > 0
-          ? "Кадры копятся при просмотре — чем дольше смотришь, тем богаче перемотка."
-          : "Пока без кадров: подсказка показывает только таймкод."}
+        {mode === "server"
+          ? `Серверный атлас · ${atlasCount} кадр. (локальный захват отключён).`
+          : count > 0
+            ? `Локальный кэш · ${count} кадр. Кадры копятся при просмотре.`
+            : "Пока без кадров: подсказка показывает только таймкод."}
       </p>
     </section>
   );
@@ -400,48 +542,83 @@ export const scrubPreview: PlayerExtension = {
   name: "Превью перемотки",
   setup(ctx): Unsubscribe {
     const session = createSession(ctx.storage);
+    const applyAtlas = (preview: PlaybackScrubPreview | null | undefined) => {
+      const next =
+        preview && Array.isArray(preview.atlases) && preview.atlases.length > 0
+          ? preview
+          : null;
+      session.atlasCache.clear();
+      session.scrubPreview = next;
+      if (next && next.atlases[0]) {
+        session.atlasCache.ensureLoaded(next.atlases[0].index, next.atlases[0].url);
+      }
+    };
+
     const stopOpen = ctx.onOpen((info) => {
       session.persist();
-      session.fileKey = currentMediaKey(info.url);
-      session.frames = parsePreviewCache(
-        ctx.storage.get(`frames.${session.fileKey}`, []),
+      session.fileKey = info.contentKey || currentMediaKey(info.url);
+      const legacyFrameKeys = (info.legacyKeys ?? [])
+        .filter((k) => Boolean(k))
+        .map((k) => `frames.${k}`);
+      const raw = readThroughStorage<unknown[]>(
+        ctx.storage,
+        `frames.${session.fileKey}`,
+        legacyFrameKeys,
+        (v) => Array.isArray(v) && v.length > 0,
       );
+      session.frames = parsePreviewCache(raw ?? ctx.storage.get(`frames.${session.fileKey}`, []));
       session.sincePersist = 0;
       session.durationSec = ctx.getSnapshot().duration;
+      applyAtlas(info.scrubPreview);
       session.notify();
     });
+
+    const stopScrubPreview = ctx.onScrubPreview((preview) => {
+      applyAtlas(preview);
+      session.notify();
+    });
+
     const stopClose = ctx.onClose(() => {
       session.persist();
       session.frames = [];
+      session.atlasCache.clear();
+      session.scrubPreview = null;
     });
+
     const stopSnap = ctx.onSnapshot((snapshot) => {
       if (snapshot.duration > 0 && snapshot.duration !== session.durationSec) {
         session.durationSec = snapshot.duration;
       }
     });
+
     const stopFrames = ctx.frames.subscribe(
       (sample) => session.capture(sample),
       { maxFps: CAPTURE_MAX_FPS },
     );
+
     const stopTooltip = ctx.ui.add("overlay", () => (
       <ScrubPreviewTooltip session={session} />
     ));
     const stopRow = ctx.ui.add("settings.menu", () => (
       <ScrubPreviewRow session={session} />
     ));
+
     // A file may already be playing when the extension mounts.
     session.fileKey = currentMediaKey(ctx.getSnapshot().url);
     session.frames = parsePreviewCache(
       ctx.storage.get(`frames.${session.fileKey}`, []),
     );
     session.durationSec = ctx.getSnapshot().duration;
+
     return () => {
       session.persist();
+      session.atlasCache.clear();
       stopTooltip();
       stopRow();
       stopFrames();
       stopSnap();
       stopClose();
+      stopScrubPreview();
       stopOpen();
     };
   },

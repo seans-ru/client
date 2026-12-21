@@ -20,6 +20,7 @@ import {
   formatPlaybackAudioLabel,
   loadAudioPreference,
   loadAudioRuleKind,
+  migrateAudioPreference,
   noteAudioPick,
   resolvePreferredAudioTrack,
   saveAudioPreference,
@@ -28,7 +29,7 @@ import {
 import {
   catalogEpisodes,
   catalogSeasonGroups,
-  findEpisodeById,
+  findCurrentEpisode,
   isEpisodePlayable,
   isSeriesCatalog,
   mediaEpisodesToCatalog,
@@ -72,24 +73,30 @@ export type UsePlaybackState = {
   selectAudio: (trackId: string | number) => void;
   /** Force a playback refetch (retry / after episode change). */
   reload: () => void;
+  /** Imperative refetch returning the latest playback snapshot (for 403 / atlas refresh). */
+  refreshPlayback: () => Promise<PlaybackResponse | null>;
 };
 
 /**
  * Load + poll playback for a media item (optionally a specific series episode).
- *
- * The seans API selects the episode with `?season=&episode=` — not by file id.
- * `fileId` is still used for the audio preference key and history.
+ * Works for public HLS catalog titles and `roomMode` as well as legacy rows.
  */
 export function usePlayback(
   mediaId: string | number | null,
   fileId: string | number | null,
   options: {
     enabled?: boolean;
+    roomMode?: boolean;
+    episodeId?: string | null;
+    assetId?: string | null;
     season?: number | null;
     episode?: number | null;
   } = {},
 ): UsePlaybackState {
   const enabled = options.enabled !== false && mediaId != null;
+  const roomMode = options.roomMode === true;
+  const episodeId = options.episodeId ?? null;
+  const assetId = options.assetId ?? null;
   const season = options.season ?? null;
   const episode = options.episode ?? null;
   const [playback, setPlayback] = useState<PlaybackResponse | null>(null);
@@ -111,57 +118,66 @@ export function usePlayback(
 
   const mediaKey = mediaId == null ? "" : String(mediaId);
   const fileKey = fileId == null ? "" : String(fileId);
+  const activeEpisodeId = playback?.episode_id ?? episodeId;
 
-  // Load saved preference when the playable unit changes.
+  // Load saved preference when the playable unit changes (read-through migration).
   useEffect(() => {
-    if (!mediaKey || !fileKey) {
+    if (!mediaKey) {
       setSelectedAudioId(null);
       setExplicitAudioId(null);
       setRuleKind(null);
       return;
     }
-    const key = audioPrefKey({
-      kind: "episode",
-      mediaId: mediaKey,
-      fileId: fileKey,
-    });
+    const legacyKeys: string[] = [];
+    if (fileKey) {
+      legacyKeys.push(
+        audioPrefKey({ kind: "episode", mediaId: mediaKey, fileId: fileKey }),
+      );
+    }
+    const canonicalKey = activeEpisodeId
+      ? audioPrefKey({ kind: "episode", mediaId: mediaKey, episodeId: activeEpisodeId })
+      : fileKey
+        ? audioPrefKey({ kind: "episode", mediaId: mediaKey, fileId: fileKey })
+        : audioPrefKey({ kind: "movie", mediaId: mediaKey });
     const saved =
-      loadAudioPreference(key) ??
+      migrateAudioPreference(canonicalKey, legacyKeys) ??
       loadAudioPreference(audioPrefKey({ kind: "movie", mediaId: mediaKey }));
     setSelectedAudioId(saved);
-    // A new unit drops the in-session pick and re-reads the user rule.
     setExplicitAudioId(null);
     setRuleKind(loadAudioRuleKind());
-  }, [mediaKey, fileKey]);
+  }, [mediaKey, fileKey, activeEpisodeId]);
 
   const fetchOnce = useCallback(
-    async (signal: AbortSignal) => {
-      if (!enabled) return;
+    async (signal?: AbortSignal): Promise<PlaybackResponse | null> => {
+      if (!enabled) return null;
       try {
         const next = await fetchPlayback(mediaId as ApiId, {
+          episodeId,
+          assetId,
           season,
           episode,
           signal,
         });
-        if (signal.aborted) return;
+        if (signal?.aborted) return null;
         setPlayback(next);
         setStatus("ready");
         setError(null);
+        return next;
       } catch (cause) {
-        if (signal.aborted) return;
+        if (signal?.aborted) return null;
         const message =
           cause instanceof Error && cause.message
             ? cause.message
             : "Не удалось загрузить состояние загрузки";
-        // Keep the last good snapshot on transient poll errors.
         if (playbackRef.current) {
-          return;
+          return null;
         }
         setError(message);
         setStatus("error");
+        return null;
       }
     },
-    [enabled, mediaId, season, episode],
+    [enabled, mediaId, episodeId, assetId, season, episode],
   );
 
   // Initial load + reload token.
@@ -175,12 +191,12 @@ export function usePlayback(
     setStatus((s) => (s === "ready" ? s : "loading"));
     void fetchOnce(controller.signal);
     return () => controller.abort();
-  }, [enabled, mediaKey, fileKey, season, episode, reloadToken, fetchOnce]);
+  }, [enabled, mediaKey, fileKey, episodeId, assetId, season, episode, reloadToken, fetchOnce]);
 
-  // Fallback series list: playback.catalog is often absent on the Seans API.
+  // Series episode list (GET /api/media/{id}/episodes) when playback omits `catalog`.
   useEffect(() => {
-    if (!enabled) {
-      setEpisodesCatalog(null);
+    if (!enabled || roomMode) {
+      if (roomMode) setEpisodesCatalog(null);
       return;
     }
     const controller = new AbortController();
@@ -193,7 +209,6 @@ export function usePlayback(
         if (cancelled || controller.signal.aborted) return;
         setEpisodesCatalog(mediaEpisodesToCatalog(payload));
       } catch {
-        // Optional feature — leave catalog empty so the picker stays hidden.
         if (!cancelled) setEpisodesCatalog(null);
       }
     })();
@@ -201,12 +216,12 @@ export function usePlayback(
       cancelled = true;
       controller.abort();
     };
-  }, [enabled, mediaKey, reloadToken]);
+  }, [enabled, roomMode, mediaKey, reloadToken]);
 
-  // Poll while incomplete (5–10 s cadence). `stream: null` also polls.
+  // Poll while incomplete (5–10 s cadence); skipped for HLS, complete VOD, and rooms.
   useEffect(() => {
-    if (!enabled || !playback) return;
-    if (playback.stream?.complete) return;
+    if (!enabled || roomMode || !playback) return;
+    if (playback.hls?.master_url || playback.stream?.complete) return;
     let cancelled = false;
     let controller: AbortController | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -227,16 +242,25 @@ export function usePlayback(
       if (timer) clearTimeout(timer);
       controller?.abort();
     };
-  }, [enabled, playback, fetchOnce]);
+  }, [enabled, roomMode, playback, fetchOnce]);
 
   const mode = useMemo(
-    () => resolvePlaybackMode(playback?.stream ?? null, playback?.video ?? null),
+    () =>
+      resolvePlaybackMode(
+        playback?.stream ?? null,
+        playback?.video ?? null,
+        playback?.hls ?? null,
+      ),
     [playback],
   );
 
   const limit = useMemo(
     () =>
-      seekLimitFromPlayback(playback?.stream ?? null, playback?.video ?? null),
+      seekLimitFromPlayback(
+        playback?.stream ?? null,
+        playback?.video ?? null,
+        playback?.hls ?? null,
+      ),
     [playback],
   );
 
@@ -251,12 +275,24 @@ export function usePlayback(
     [playback, episodesCatalog],
   );
 
+  const matchedEpisode = useMemo(
+    () =>
+      playback
+        ? findCurrentEpisode(catalog, {
+            episodeId: playback.episode_id ?? episodeId,
+            fileId: playback.file_id,
+            season: playback.season ?? season,
+            episode: playback.episode ?? episode,
+          })
+        : null,
+    [playback, catalog, episodeId, season, episode],
+  );
+
   const audioTracks = useMemo(() => {
-    const ep = playback ? findEpisodeById(catalog, playback.file_id) : null;
-    return ep?.audio_tracks?.length
-      ? ep.audio_tracks
+    return matchedEpisode?.audio_tracks?.length
+      ? matchedEpisode.audio_tracks
       : (playback?.audio_tracks ?? []);
-  }, [playback, catalog]);
+  }, [playback, matchedEpisode]);
 
   const audioOptions = useMemo<PlaybackAudioOption[]>(
     () =>
@@ -269,7 +305,6 @@ export function usePlayback(
   );
 
   const selectedAudio = useMemo(() => {
-    // Issue #9 priority: explicit in-session → rule → remembered → default.
     return resolvePreferredAudioTrack(audioTracks, {
       preferredId: explicitAudioId,
       savedId: selectedAudioId,
@@ -282,48 +317,52 @@ export function usePlayback(
       const id = String(trackId);
       setSelectedAudioId(id);
       setExplicitAudioId(id);
-      if (!mediaKey || !fileKey) return;
-      // Default product scope: per-episode (movie shares the same key shape).
-      saveAudioPreference(
-        audioPrefKey({
-          kind: "episode",
-          mediaId: mediaKey,
-          fileId: fileKey,
-        }),
-        trackId,
-      );
+      if (!mediaKey) return;
+      if (activeEpisodeId) {
+        saveAudioPreference(
+          audioPrefKey({
+            kind: "episode",
+            mediaId: mediaKey,
+            episodeId: activeEpisodeId,
+          }),
+          trackId,
+        );
+      } else if (fileKey) {
+        saveAudioPreference(
+          audioPrefKey({
+            kind: "episode",
+            mediaId: mediaKey,
+            fileId: fileKey,
+          }),
+          trackId,
+        );
+      }
       saveAudioPreference(
         audioPrefKey({ kind: "movie", mediaId: mediaKey }),
         trackId,
       );
-      // Smart memory (issue #9): remember the pick kind for the one-shot
-      // «сделать постоянным» offer (2+ same-kind picks in one series).
       const picked = audioTracks.find((t) => String(t.id) === id) ?? null;
       if (picked) noteAudioPick(mediaKey, classifyAudioKind(picked));
     },
-    [mediaKey, fileKey, audioTracks],
+    [mediaKey, activeEpisodeId, fileKey, audioTracks],
   );
 
   const episodes = useMemo(() => catalogEpisodes(catalog), [catalog]);
   const seasonGroups = useMemo(() => catalogSeasonGroups(catalog), [catalog]);
-  const currentEpisode = useMemo(
-    () => (playback ? findEpisodeById(catalog, playback.file_id) : null),
-    [playback, catalog],
-  );
+  const currentEpisode = matchedEpisode;
 
   const canPlay = useMemo(() => {
     if (!playback) return false;
-    // Catalog episode gate (series picker).
     if (currentEpisode && !isEpisodePlayable(currentEpisode)) return false;
     if (playback.video.primary === false) return false;
-    // Complete VOD (also legacy uploaded files with a synthesized stream).
+    // HLS master playlist is always immediately playable with full VOD seek.
+    if (playback.hls?.master_url) return true;
     if (playback.stream?.complete || playback.video.url) return true;
-    // Progressive starts as soon as the worker reports stream_ready.
     if (playback.stream?.ready) return true;
-    // No stream snapshot: try the final object (legacy VOD); PlayerScreen
-    // falls back to fetchFileUrl and only waits if that 404s.
     return playback.stream == null;
   }, [playback, currentEpisode]);
+
+  const refreshPlayback = useCallback(() => fetchOnce(), [fetchOnce]);
 
   return {
     status,
@@ -343,5 +382,6 @@ export function usePlayback(
     canPlay,
     selectAudio,
     reload: () => setReloadToken((t) => t + 1),
+    refreshPlayback,
   };
 }

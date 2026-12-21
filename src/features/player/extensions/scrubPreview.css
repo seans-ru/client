@@ -31,9 +31,16 @@
   object-fit: cover;
   border-radius: 4px;
   background: #000;
-  /* Source frames are stride samples (в‰¤32 px) — smooth upscale reads as a
+  /* Source frames are stride samples (<=32 px) — smooth upscale reads as a
      soft thumbnail instead of blocky pixels. */
   image-rendering: auto;
+}
+
+.player-scrub-preview-sprite {
+  display: none;
+  border-radius: 4px;
+  background-color: #000;
+  background-repeat: no-repeat;
 }
 
 .player-scrub-preview-time {

@@ -20,21 +20,18 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
-import { fetchHistory, fetchMediaEpisodes, fetchPlayback } from "../../../api/endpoints";
-import { isHistoryCompleted, findHistoryForFile } from "../../history/historyHelpers";
-import {
-  findLibraryFileForEpisode,
-  resolveFileMedia,
-} from "../useMediaLookup";
+import { fetchHistory, fetchMediaEpisodes, fetchPlayback, resolveCatalogPlaybackTarget } from "../../../api/endpoints";
+import { findHistoryForFile, isHistoryCompleted } from "../../history/historyHelpers";
 import {
   formatEpisodeCode,
   formatEpisodePickerLabel,
   isSeriesCatalog,
   mediaEpisodesToCatalog,
-  nextPlayableEpisode,
+  nextPlayableEpisodeForTarget,
 } from "../episodeHelpers";
-import { ROUTES, getCurrentHashRoute, matchPlayerRoute } from "../../../lib/routeResolver";
-import type { PlayerExtension, Unsubscribe } from "./types";
+import { openPlayerTarget } from "../playerNav";
+import { getCurrentHashRoute, parsePlayerRoute } from "../../../lib/routeResolver";
+import type { OpenInfo, PlayerExtension, Unsubscribe } from "./types";
 import type { ExtensionStorage } from "./types";
 import {
   createPositionTrack,
@@ -58,8 +55,12 @@ const TRIGGER_KEY = "trigger";
 const WATCHED_KEY = "watchedPolicy";
 
 export type NextEpisodeInfo = {
-  /** Library file id to open (resolved like `handleSelectEpisode`). */
+  /** Episode or legacy file id to open. */
   targetFileId: string;
+  episodeId: string | null;
+  mediaId: string | null;
+  season: number;
+  episode: number;
   code: string;
   title: string;
   /** Full picker-style label (`S01E03 · Название`). */
@@ -164,42 +165,86 @@ function createSession(storage: ExtensionStorage): AutoNextSession {
   return session;
 }
 
+export type AutoNextTarget = {
+  mediaId?: string | null;
+  episodeId?: string | null;
+  legacyFileId?: string | null;
+  season?: number | null;
+  episode?: number | null;
+};
+
 /**
- * Resolve the next playable episode exactly like the picker switch does:
- * catalog from playback/episodes, library file id for the target S/E.
- * Returns null for films, same-file packs (out of scope) and lookup misses.
+ * Resolve the next playable episode without touching `/api/library`:
+ * fetches `GET /api/media/{id}/episodes` (falling back to `fetchPlayback`)
+ * and checks watch history by `episode_id` (with fallback to `task_file_id`).
  */
 export async function resolveNextEpisode(
-  fileId: string,
+  targetOrFileId: string | AutoNextTarget,
 ): Promise<NextEpisodeInfo | null> {
-  const media = await resolveFileMedia(fileId);
-  if (!media || media.mediaId == null) return null;
-  const mediaId = media.mediaId;
-  const playback = await fetchPlayback(mediaId, {
-    season: media.season,
-    episode: media.episode,
-  }).catch(() => null);
-  let catalog = playback?.catalog ?? null;
-  if (!catalog) {
-    const episodes = await fetchMediaEpisodes(mediaId).catch(() => null);
-    catalog = episodes ? mediaEpisodesToCatalog(episodes) : null;
+  const input: AutoNextTarget =
+    typeof targetOrFileId === "string"
+      ? { legacyFileId: targetOrFileId }
+      : targetOrFileId;
+
+  let mediaId = input.mediaId ?? null;
+  let episodeId = input.episodeId ?? null;
+  let season = input.season ?? null;
+  let episode = input.episode ?? null;
+  const legacyFileId = input.legacyFileId ?? null;
+
+  if (mediaId == null) {
+    const resolved = await resolveCatalogPlaybackTarget({
+      episodeId,
+      taskFileId: episodeId ? null : legacyFileId,
+    }).catch(() => null);
+    if (!resolved || resolved.media_id == null) return null;
+    mediaId = String(resolved.media_id);
+    episodeId = episodeId ?? resolved.episode_id;
+    season = season ?? resolved.season;
+    episode = episode ?? resolved.episode;
+  }
+
+  // Prefer GET /api/media/{id}/episodes (zero playback overhead for HLS series).
+  let catalog = await fetchMediaEpisodes(mediaId)
+    .then((payload) => mediaEpisodesToCatalog(payload))
+    .catch(() => null);
+  if (!catalog || !isSeriesCatalog(catalog)) {
+    const playback = await fetchPlayback(mediaId, {
+      episodeId,
+      season,
+      episode,
+    }).catch(() => null);
+    catalog = playback?.catalog ?? catalog;
   }
   if (!catalog || !isSeriesCatalog(catalog)) return null;
-  const next = nextPlayableEpisode(catalog, fileId);
+
+  const next = nextPlayableEpisodeForTarget(catalog, {
+    episodeId,
+    fileId: legacyFileId,
+    season,
+    episode,
+  });
   if (!next) return null;
-  const resolved =
-    (await findLibraryFileForEpisode(mediaId, next.season, next.episode).catch(
-      () => null,
-    )) ?? (next.id != null ? String(next.id) : null);
-  if (!resolved || resolved === String(fileId)) return null;
+  const nextId = next.id != null ? String(next.id) : null;
+  if (!nextId || nextId === String(episodeId ?? legacyFileId ?? "")) return null;
+
+  const isUuidLike = nextId.includes("-");
   const watched = await fetchHistory({ limit: 200 })
     .then((rows) => {
-      const row = findHistoryForFile(rows, resolved);
+      const rowByEp = rows.find(
+        (r) => r.episode_id != null && String(r.episode_id) === nextId,
+      );
+      const row = rowByEp ?? findHistoryForFile(rows, nextId);
       return row ? isHistoryCompleted(row) : false;
     })
     .catch(() => false);
+
   return {
-    targetFileId: resolved,
+    targetFileId: nextId,
+    episodeId: isUuidLike ? nextId : null,
+    mediaId,
+    season: next.season,
+    episode: next.episode,
     code: formatEpisodeCode(next.season, next.episode, next.episode_end),
     title: String(next.title ?? "").trim(),
     label: formatEpisodePickerLabel(next),
@@ -214,7 +259,7 @@ function AutoNextCard({
   onGo,
 }: {
   session: AutoNextSession;
-  onGo: (targetFileId: string) => void;
+  onGo: (next: NextEpisodeInfo) => void;
 }): ReactElement | null {
   const version = useSyncExternalStore(session.subscribe, () => session.version);
   const enabled = useSyncExternalStore(
@@ -309,7 +354,7 @@ function AutoNextCard({
       if (displayed <= 0 && !hoverRef.current && next) {
         visibleRef.current = false;
         setVisible(false);
-        onGo(next.targetFileId);
+        onGo(next);
       }
     }, 350);
     return () => clearInterval(timer);
@@ -345,7 +390,7 @@ function AutoNextCard({
         <button
           type="button"
           className="player-autonext-primary"
-          onClick={() => onGo(next.targetFileId)}
+          onClick={() => onGo(next)}
         >
           Смотреть дальше
         </button>
@@ -455,29 +500,57 @@ export const autoNext: PlayerExtension = {
       };
     };
 
-    const go = (targetFileId: string): void => {
-      window.location.hash = ROUTES.player(targetFileId);
+    const go = (next: NextEpisodeInfo): void => {
+      openPlayerTarget({
+        mediaId: next.mediaId,
+        episodeId: next.episodeId ?? next.targetFileId,
+        legacyFileId: next.episodeId ? null : next.targetFileId,
+        season: next.season,
+        episode: next.episode,
+      });
     };
 
     let resolveToken = 0;
-    const resolve = async (): Promise<void> => {
+    let activeTarget: AutoNextTarget | null = null;
+    const resolve = async (info?: OpenInfo): Promise<void> => {
       const token = ++resolveToken;
       session.track = createPositionTrack();
       session.setNext(null);
-      const routeId = matchPlayerRoute(getCurrentHashRoute());
+      const route = parsePlayerRoute(getCurrentHashRoute());
       // Rooms (`#/room/...`) are host-driven — no auto-next there.
-      if (!routeId) return;
+      if (!route && !info?.mediaId) return;
+      const target: AutoNextTarget = info
+        ? {
+            mediaId: info.mediaId ?? null,
+            episodeId: info.episodeId ?? (route?.kind === "episode" ? route.id : null),
+            legacyFileId: route?.kind === "legacy" ? route.id : null,
+            season: info.season ?? null,
+            episode: info.episode ?? null,
+          }
+        : activeTarget ?? {
+            episodeId: route?.kind === "episode" ? route.id : null,
+            legacyFileId: route?.kind === "legacy" ? route.id : null,
+          };
       try {
-        const info = await resolveNextEpisode(routeId);
+        const next = await resolveNextEpisode(target);
         if (token !== resolveToken) return;
-        session.setNext(info);
+        session.setNext(next);
       } catch {
         if (token === resolveToken) session.setNext(null);
       }
     };
 
-    const stopOpen = ctx.onOpen(() => {
-      void resolve();
+    const stopOpen = ctx.onOpen((info) => {
+      activeTarget = {
+        mediaId: info.mediaId ?? null,
+        episodeId: info.episodeId ?? null,
+        legacyFileId: parsePlayerRoute(getCurrentHashRoute())?.kind === "legacy"
+          ? parsePlayerRoute(getCurrentHashRoute())!.id
+          : null,
+        season: info.season ?? null,
+        episode: info.episode ?? null,
+      };
+      void resolve(info);
     });
     const stopClose = ctx.onClose(() => {
       resolveToken += 1;

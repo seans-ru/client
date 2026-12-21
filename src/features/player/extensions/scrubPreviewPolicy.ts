@@ -5,6 +5,8 @@
  * bucketed so at most one frame is stored per `captureStepSec` window.
  */
 
+import type { PlaybackScrubPreview } from "../../../api/playback";
+
 /** Hard cap of cached thumbnails per file. */
 export const MAX_PREVIEW_FRAMES = 180;
 /** Minimum seconds between captured frames (issue: 1/5вЂ“10 s). */
@@ -130,4 +132,89 @@ export function parsePreviewCache(raw: unknown): PreviewFrame[] {
   }
   out.sort((a, b) => a.tSec - b.tSec);
   return out.slice(-MAX_PREVIEW_FRAMES);
+}
+
+export type AtlasTile = {
+  atlasIdx: number;
+  url: string;
+  col: number;
+  row: number;
+  offsetX: number;
+  offsetY: number;
+  tileIdx: number;
+  tileWidth: number;
+  tileHeight: number;
+  atlasWidth: number;
+  atlasHeight: number;
+};
+
+/**
+ * Resolve a playback timestamp (seconds) to a tile inside the server-provided
+ * `playback.scrub_preview` sprite atlas.
+ */
+export function resolveAtlasTile(
+  spec: PlaybackScrubPreview | null | undefined,
+  tSec: number,
+): AtlasTile | null {
+  if (!spec || !Array.isArray(spec.atlases) || spec.atlases.length === 0) {
+    return null;
+  }
+  const tileWidth = Math.trunc(spec.tile_width);
+  const tileHeight = Math.trunc(spec.tile_height);
+  const cols = Math.trunc(spec.cols);
+  const rows = Math.trunc(spec.rows);
+  const interval = spec.interval_sec;
+  const count = Math.trunc(spec.count);
+  if (
+    tileWidth <= 0 ||
+    tileHeight <= 0 ||
+    cols <= 0 ||
+    rows <= 0 ||
+    !Number.isFinite(interval) || interval <= 0 ||
+    count <= 0
+  ) {
+    return null;
+  }
+
+  const rawSec = Number.isFinite(tSec) ? tSec : 0;
+  const clampedTile = Math.min(
+    count - 1,
+    Math.max(0, Math.round(rawSec / interval)),
+  );
+  const tilesPerAtlas = cols * rows;
+  const atlasPos = Math.floor(clampedTile / tilesPerAtlas);
+  const atlasEntry = spec.atlases[Math.min(atlasPos, spec.atlases.length - 1)];
+  if (!atlasEntry || !atlasEntry.url) return null;
+
+  const localIdx = clampedTile % tilesPerAtlas;
+  const col = localIdx % cols;
+  const row = Math.floor(localIdx / cols);
+
+  return {
+    atlasIdx: atlasEntry.index,
+    url: atlasEntry.url,
+    col,
+    row,
+    offsetX: col === 0 ? 0 : -col * tileWidth,
+    offsetY: row === 0 ? 0 : -row * tileHeight,
+    tileIdx: clampedTile,
+    tileWidth,
+    tileHeight,
+    atlasWidth: cols * tileWidth,
+    atlasHeight: rows * tileHeight,
+  };
+}
+
+/** True when local `ctx.frames` sampling should stay active (disabled when server atlas is present). */
+export function shouldCaptureLocalPreview(hasServerAtlas: boolean): boolean {
+  return !hasServerAtlas;
+}
+
+/** Active scrub-preview source mode for UI display. */
+export function resolveScrubPreviewMode(
+  preview: PlaybackScrubPreview | null | undefined,
+): "server" | "local" {
+  return preview && Array.isArray(preview.atlases) && preview.atlases.length > 0
+    ? "server"
+    : "local";
 }

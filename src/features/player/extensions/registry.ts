@@ -10,6 +10,7 @@
  */
 
 import type { ReactNode } from "react";
+import type { PlaybackScrubPreview } from "../../../api/playback";
 import type { PlayerSnapshot } from "../playerTypes";
 import type {
   ExtensionStorage,
@@ -45,6 +46,7 @@ export type ExtensionRuntime = {
   notifyOpen(info: OpenInfo): void;
   notifyClose(): void;
   notifySnapshot(snapshot: PlayerSnapshot): void;
+  notifyScrubPreview(preview: PlaybackScrubPreview | null): void;
   /** Snapshot of slot contributions for the UI layer (used by slots.tsx later). */
   getSlotEntries(slot: PlayerUiSlot): ReadonlyArray<SlotEntry>;
   subscribeSlots(cb: () => void): Unsubscribe;
@@ -108,6 +110,7 @@ export function createExtensionRuntime(
   const openSignal = createSignal<[OpenInfo]>();
   const closeSignal = createSignal<[]>();
   const snapshotSignal = createSignal<[PlayerSnapshot]>();
+  const scrubPreviewSignal = createSignal<[PlaybackScrubPreview | null]>();
   const slotsSignal = createSignal<[]>();
   const slotEntries = new Map<PlayerUiSlot, SlotEntry[]>();
 
@@ -130,6 +133,7 @@ export function createExtensionRuntime(
       onSnapshot: (cb) => snapshotSignal.add(ext.id, cb),
       onOpen: (cb) => openSignal.add(ext.id, cb),
       onClose: (cb) => closeSignal.add(ext.id, cb),
+      onScrubPreview: (cb) => scrubPreviewSignal.add(ext.id, cb),
       mpv: deps.mpv,
       frames: deps.frames,
       ui: {
@@ -182,6 +186,7 @@ export function createExtensionRuntime(
     notifyOpen: (info) => openSignal.emit(info),
     notifyClose: () => closeSignal.emit(),
     notifySnapshot: (snapshot) => snapshotSignal.emit(snapshot),
+    notifyScrubPreview: (preview) => scrubPreviewSignal.emit(preview),
     getSlotEntries: (slot) => slotEntries.get(slot) ?? EMPTY_SLOT_ENTRIES,
     subscribeSlots: (cb) => slotsSignal.add("slots", cb),
     dispose: () => {
@@ -200,6 +205,7 @@ export function createExtensionRuntime(
       openSignal.clear();
       closeSignal.clear();
       snapshotSignal.clear();
+      scrubPreviewSignal.clear();
       slotsSignal.clear();
       slotEntries.clear();
     },

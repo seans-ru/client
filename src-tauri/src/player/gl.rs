@@ -41,6 +41,12 @@ const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
 const GL_VERSION: u32 = 0x1F02;
+const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+const GL_STREAM_READ: u32 = 0x88E1;
+const GL_READ_ONLY: u32 = 0x88B8;
+const GL_SYNC_FLUSH_COMMANDS_BIT: u32 = 0x0001;
+const GL_TIMEOUT_EXPIRED: u32 = 0x911B;
+const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
 
 /* --------------------------------------------------------- pixel format */
 
@@ -90,7 +96,6 @@ type FnGlReadPixels =
     unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
 type FnGlPixelStorei = unsafe extern "system" fn(u32, i32);
 type FnGlViewport = unsafe extern "system" fn(i32, i32, i32, i32);
-type FnGlFinish = unsafe extern "system" fn();
 type FnGlGetString = unsafe extern "system" fn(u32) -> *const c_char;
 type FnGlClearColor = unsafe extern "system" fn(f32, f32, f32, f32);
 type FnGlClear = unsafe extern "system" fn(u32);
@@ -111,6 +116,15 @@ type FnGetDc = unsafe extern "system" fn(HWND) -> HDC;
 type FnReleaseDc = unsafe extern "system" fn(HWND, HDC) -> i32;
 type FnGetProcAddress =
     unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void;
+type FnGlGenBuffers = unsafe extern "system" fn(i32, *mut u32);
+type FnGlDeleteBuffers = unsafe extern "system" fn(i32, *const u32);
+type FnGlBindBuffer = unsafe extern "system" fn(u32, u32);
+type FnGlBufferData = unsafe extern "system" fn(u32, isize, *const c_void, u32);
+type FnGlMapBuffer = unsafe extern "system" fn(u32, u32) -> *mut c_void;
+type FnGlUnmapBuffer = unsafe extern "system" fn(u32) -> u8;
+type FnGlFenceSync = unsafe extern "system" fn(u32, u32) -> *mut c_void;
+type FnGlClientWaitSync = unsafe extern "system" fn(*mut c_void, u32, u64) -> u32;
+type FnGlDeleteSync = unsafe extern "system" fn(*mut c_void);
 
 struct GlApi {
     _opengl: libloading::Library,
@@ -126,7 +140,6 @@ struct GlApi {
     gl_read_pixels: FnGlReadPixels,
     gl_pixel_storei: FnGlPixelStorei,
     gl_viewport: FnGlViewport,
-    gl_finish: FnGlFinish,
     gl_get_string: FnGlGetString,
     gl_clear_color: FnGlClearColor,
     gl_clear: FnGlClear,
@@ -179,7 +192,6 @@ impl GlApi {
             gl_read_pixels: sym(&opengl, b"glReadPixels\0")?,
             gl_pixel_storei: sym(&opengl, b"glPixelStorei\0")?,
             gl_viewport: sym(&opengl, b"glViewport\0")?,
-            gl_finish: sym(&opengl, b"glFinish\0")?,
             gl_get_string: sym(&opengl, b"glGetString\0")?,
             gl_clear_color: sym(&opengl, b"glClearColor\0")?,
             gl_clear: sym(&opengl, b"glClear\0")?,
@@ -261,16 +273,91 @@ struct FboFns {
     check_framebuffer_status: FnGlCheckFramebufferStatus,
 }
 
+/// Optional GL 2.1+ PBO entry points for asynchronous pixel readback.
+struct PboFns {
+    gen_buffers: FnGlGenBuffers,
+    delete_buffers: FnGlDeleteBuffers,
+    bind_buffer: FnGlBindBuffer,
+    buffer_data: FnGlBufferData,
+    map_buffer: FnGlMapBuffer,
+    unmap_buffer: FnGlUnmapBuffer,
+}
+
+/// Optional GL 3.2 / ARB_sync fence entry points (non-blocking PBO polling).
+struct SyncFns {
+    fence_sync: FnGlFenceSync,
+    client_wait_sync: FnGlClientWaitSync,
+    delete_sync: FnGlDeleteSync,
+}
+
+const SYNC_FN_NAMES: (&[&[u8]], &[&[u8]], &[&[u8]]) = (
+    &[b"glFenceSync\0", b"glFenceSyncAPPLE\0", b"glFenceSyncNV\0"],
+    &[
+        b"glClientWaitSync\0",
+        b"glClientWaitSyncAPPLE\0",
+        b"glClientWaitSyncNV\0",
+    ],
+    &[b"glDeleteSync\0", b"glDeleteSyncAPPLE\0", b"glDeleteSyncNV\0"],
+);
+
+fn load_optional_pbo(api: &GlApi) -> Option<PboFns> {
+    Some(PboFns {
+        gen_buffers: api
+            .proc(&[b"glGenBuffers\0", b"glGenBuffersARB\0", b"glGenBuffersEXT\0"])
+            .ok()?,
+        delete_buffers: api
+            .proc(&[
+                b"glDeleteBuffers\0",
+                b"glDeleteBuffersARB\0",
+                b"glDeleteBuffersEXT\0",
+            ])
+            .ok()?,
+        bind_buffer: api
+            .proc(&[b"glBindBuffer\0", b"glBindBufferARB\0", b"glBindBufferEXT\0"])
+            .ok()?,
+        buffer_data: api
+            .proc(&[b"glBufferData\0", b"glBufferDataARB\0", b"glBufferDataEXT\0"])
+            .ok()?,
+        map_buffer: api
+            .proc(&[b"glMapBuffer\0", b"glMapBufferARB\0", b"glMapBufferEXT\0"])
+            .ok()?,
+        unmap_buffer: api
+            .proc(&[
+                b"glUnmapBuffer\0",
+                b"glUnmapBufferARB\0",
+                b"glUnmapBufferEXT\0",
+            ])
+            .ok()?,
+    })
+}
+
+fn load_optional_sync(api: &GlApi) -> Option<SyncFns> {
+    Some(SyncFns {
+        fence_sync: api.proc(SYNC_FN_NAMES.0).ok()?,
+        client_wait_sync: api.proc(SYNC_FN_NAMES.1).ok()?,
+        delete_sync: api.proc(SYNC_FN_NAMES.2).ok()?,
+    })
+}
+
 pub struct GlSurface {
     hwnd: HWND,
     hdc: HDC,
     hglrc: isize,
     api: Arc<GlApi>,
     fbo_fns: FboFns,
+    pbo_fns: Option<PboFns>,
+    sync_fns: Option<SyncFns>,
     fbo: u32,
     texture: u32,
     width: i32,
     height: i32,
+    /// 2-slot async PBO ring (recreated only when `(width, height)` changes).
+    pbo_ids: [u32; 2],
+    pbo_valid: [bool; 2],
+    pbo_fences: [*mut c_void; 2],
+    pbo_idx: usize,
+    pbo_byte_len: usize,
+    needs_resize_flush: bool,
 }
 
 impl GlSurface {
@@ -363,6 +450,17 @@ impl GlSurface {
                 b"glCheckFramebufferStatusEXT\0",
             ])?,
         };
+        let pbo_fns = load_optional_pbo(&api);
+        let sync_fns = load_optional_sync(&api);
+        println!(
+            "[player] GL PBO: {} (fence_sync={})",
+            if pbo_fns.is_some() {
+                "enabled"
+            } else {
+                "fallback"
+            },
+            sync_fns.is_some()
+        );
 
         let mut surface = GlSurface {
             hwnd,
@@ -370,10 +468,18 @@ impl GlSurface {
             hglrc,
             api,
             fbo_fns,
+            pbo_fns,
+            sync_fns,
             fbo: 0,
             texture: 0,
             width: width.max(2),
             height: height.max(2),
+            pbo_ids: [0; 2],
+            pbo_valid: [false; 2],
+            pbo_fences: [std::ptr::null_mut(); 2],
+            pbo_idx: 0,
+            pbo_byte_len: 0,
+            needs_resize_flush: false,
         };
         surface.create_target()?;
         surface.apply_state();
@@ -383,9 +489,9 @@ impl GlSurface {
         unsafe {
             (surface.api.gl_clear_color)(1.0, 0.0, 0.0, 1.0);
             (surface.api.gl_clear)(GL_COLOR_BUFFER_BIT);
-            (surface.api.gl_finish)();
         }
-        let probe = surface.read_pixels();
+        let mut probe = vec![0u8; surface.byte_len()];
+        surface.read_pixels_sync_into(&mut probe);
         let px = probe.get(0..4).unwrap_or(&[0, 0, 0, 0]);
         println!(
             "[player] GL self-test probe RGBA {}/{}/{}/{}",
@@ -398,7 +504,50 @@ impl GlSurface {
         Ok(surface)
     }
 
-    /// (Re)allocate the texture-backed FBO at the current size.
+    fn byte_len(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 4
+    }
+
+    unsafe fn clear_pbo_fences(&mut self) {
+        if let Some(sync) = &self.sync_fns {
+            for fence in &mut self.pbo_fences {
+                if !fence.is_null() {
+                    (sync.delete_sync)(*fence);
+                    *fence = std::ptr::null_mut();
+                }
+            }
+        } else {
+            self.pbo_fences = [std::ptr::null_mut(); 2];
+        }
+    }
+
+    unsafe fn ensure_pbos(&mut self) {
+        if self.pbo_fns.is_none() {
+            return;
+        }
+        let needed = self.byte_len();
+        self.clear_pbo_fences();
+        self.pbo_valid = [false; 2];
+        self.pbo_idx = 0;
+        if let Some(pbo) = &self.pbo_fns {
+            if self.pbo_ids[0] == 0 {
+                (pbo.gen_buffers)(2, self.pbo_ids.as_mut_ptr());
+            }
+            for &id in &self.pbo_ids {
+                (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, id);
+                (pbo.buffer_data)(
+                    GL_PIXEL_PACK_BUFFER,
+                    needed as isize,
+                    std::ptr::null(),
+                    GL_STREAM_READ,
+                );
+            }
+            (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+        }
+        self.pbo_byte_len = needed;
+    }
+
+    /// (Re)allocate the texture-backed FBO (and PBO ring) at the current size.
     fn create_target(&mut self) -> Result<(), String> {
         let api = &self.api;
         let fns = &self.fbo_fns;
@@ -444,6 +593,8 @@ impl GlSurface {
             }
             self.texture = tex;
             self.fbo = fbo;
+            self.ensure_pbos();
+            self.needs_resize_flush = true;
         }
         Ok(())
     }
@@ -474,7 +625,7 @@ impl GlSurface {
         }
     }
 
-    /// Resize the render target (recreates the texture when the size changed).
+    /// Resize the render target (recreates the texture & PBOs when the size changed).
     pub fn resize(&mut self, width: i32, height: i32) -> Result<(), String> {
         let w = width.max(2);
         let h = height.max(2);
@@ -492,13 +643,20 @@ impl GlSurface {
         (self.width, self.height)
     }
 
-    /// Read the FBO as tightly packed RGBA (bottom-up rows, GL order).
-    pub fn read_pixels(&self) -> Vec<u8> {
-        let len = (self.width as usize) * (self.height as usize) * 4;
-        let mut buf = vec![0u8; len];
+    /// True when at least one async PBO readback is still in flight.
+    pub fn has_pending_pbo(&self) -> bool {
+        self.pbo_valid[0] || self.pbo_valid[1]
+    }
+
+    /// Synchronous fallback readback into a caller-provided reusable `Vec<u8>`
+    /// (no `glFinish()` stall; `glReadPixels` syncs only this read).
+    pub fn read_pixels_sync_into(&self, out: &mut Vec<u8>) {
+        let len = self.byte_len();
+        if out.len() != len {
+            out.resize(len, 0);
+        }
         unsafe {
             (self.fbo_fns.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
-            (self.api.gl_finish)();
             (self.api.gl_read_pixels)(
                 0,
                 0,
@@ -506,16 +664,140 @@ impl GlSurface {
                 self.height,
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
-                buf.as_mut_ptr() as *mut c_void,
+                out.as_mut_ptr() as *mut c_void,
             );
         }
-        buf
+    }
+
+    /// Check whether PBO slot `slot` is ready without blocking, and if so map
+    /// and copy its pixels into `out`.
+    unsafe fn try_consume_pbo_slot(&mut self, slot: usize, out: &mut Vec<u8>) -> bool {
+        if !self.pbo_valid[slot] {
+            return false;
+        }
+        let Some(pbo) = &self.pbo_fns else {
+            self.pbo_valid[slot] = false;
+            return false;
+        };
+        if let Some(sync) = &self.sync_fns {
+            let fence = self.pbo_fences[slot];
+            if !fence.is_null() {
+                let status = (sync.client_wait_sync)(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+                if status == GL_TIMEOUT_EXPIRED {
+                    return false;
+                }
+                (sync.delete_sync)(fence);
+                self.pbo_fences[slot] = std::ptr::null_mut();
+            }
+        }
+        let len = self.byte_len();
+        if out.len() != len {
+            out.resize(len, 0);
+        }
+        (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbo_ids[slot]);
+        let ptr = (pbo.map_buffer)(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+        let copied = if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), len);
+            (pbo.unmap_buffer)(GL_PIXEL_PACK_BUFFER);
+            true
+        } else {
+            false
+        };
+        (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+        self.pbo_valid[slot] = false;
+        copied
+    }
+
+    /// Drain any already-completed PBO readback without issuing a new render.
+    /// Returns `true` and fills `out` when a pending frame finished on the GPU.
+    pub fn poll_pending_pbo_into(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.pbo_fns.is_none() || self.pbo_byte_len != self.byte_len() {
+            return false;
+        }
+        let prev = self.pbo_idx ^ 1;
+        let cur = self.pbo_idx;
+        unsafe {
+            if self.try_consume_pbo_slot(prev, out) {
+                return true;
+            }
+            if self.try_consume_pbo_slot(cur, out) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Asynchronous 2-slot PBO readback into `out` (reusable buffer, zero
+    /// `glFinish()`). Returns `true` when `out` received a complete RGBA frame
+    /// (either from the previous PBO slot, a resize flush, or the non-PBO
+    /// fallback). Returns `false` if the GPU is still busy and the caller should
+    /// poll `poll_pending_pbo_into` on the next tick.
+    pub fn read_pixels_pbo_into(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.needs_resize_flush || self.pbo_fns.is_none() || self.pbo_byte_len != self.byte_len()
+        {
+            self.needs_resize_flush = false;
+            unsafe { self.clear_pbo_fences() };
+            self.pbo_valid = [false; 2];
+            self.read_pixels_sync_into(out);
+            return true;
+        }
+
+        let prev = self.pbo_idx ^ 1;
+        let cur = self.pbo_idx;
+        if self.pbo_fns.is_none() {
+            self.read_pixels_sync_into(out);
+            return true;
+        }
+
+        unsafe {
+            let mut produced = self.try_consume_pbo_slot(prev, out);
+            if !produced && self.pbo_valid[prev] {
+                // Previous slot is still executing on GPU — do not overwrite the
+                // ring or stall the render thread; drain on the next tick.
+                return false;
+            }
+
+            (self.fbo_fns.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+            if let Some(pbo) = &self.pbo_fns {
+                (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbo_ids[cur]);
+                (self.api.gl_read_pixels)(
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    std::ptr::null_mut(),
+                );
+                if let Some(sync) = &self.sync_fns {
+                    let fence = (sync.fence_sync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                    self.pbo_fences[cur] = fence;
+                }
+                (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+            }
+            self.pbo_valid[cur] = true;
+            self.pbo_idx ^= 1;
+
+            // If there is no fence sync, map the just-queued slot only if no
+            // previous slot produced a frame (keeps single-frame seeks responsive).
+            if !produced && self.sync_fns.is_none() {
+                produced = self.try_consume_pbo_slot(prev, out);
+            }
+            produced
+        }
     }
 }
 
 impl Drop for GlSurface {
     fn drop(&mut self) {
         unsafe {
+            self.clear_pbo_fences();
+            if let Some(pbo) = &self.pbo_fns {
+                if self.pbo_ids[0] != 0 {
+                    (pbo.delete_buffers)(2, self.pbo_ids.as_ptr());
+                    self.pbo_ids = [0; 2];
+                }
+            }
             (self.fbo_fns.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             if self.fbo != 0 {
                 (self.fbo_fns.delete_framebuffers)(1, &self.fbo);

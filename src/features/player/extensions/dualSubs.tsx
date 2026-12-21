@@ -29,6 +29,7 @@
 
 import { useSyncExternalStore, type ReactElement } from "react";
 import { formatTrackLabel } from "../playerHelpers";
+import { readThroughStorage } from "./fileKey";
 import {
   mediaKeyFromSnapshot,
   mediaKeyFromUrl,
@@ -211,9 +212,18 @@ const DEFAULTS_KEY = "defaults";
 export function loadDualSubsState(
   storage: ExtensionStorage,
   mediaKey: string | null,
+  legacyKeys?: readonly string[],
 ): DualSubsState {
+  const canonicalKey = mediaKey != null ? FILE_PREFIX + mediaKey : null;
   const fileState =
-    mediaKey != null ? storage.get<unknown>(FILE_PREFIX + mediaKey, null) : null;
+    canonicalKey != null
+      ? (readThroughStorage<unknown>(
+          storage,
+          canonicalKey,
+          (legacyKeys ?? []).filter(Boolean).map((k) => FILE_PREFIX + k),
+          () => true,
+        ) ?? storage.get<unknown>(canonicalKey, null))
+      : null;
   if (fileState != null) return parseDualSubsState(fileState);
   return parseDualSubsState(storage.get<unknown>(DEFAULTS_KEY, null));
 }
@@ -233,7 +243,7 @@ export type DualSubsSettings = {
   getState(): DualSubsState;
   getSubTracks(): DualSubsTrackRow[];
   /** Bind a media key and restore its per-file (or default) state. */
-  loadForFile(key: string | null): DualSubsState;
+  loadForFile(key: string | null, legacyKeys?: readonly string[]): DualSubsState;
   patch(next: Partial<DualSubsState>): void;
   refreshTracks(snapshot: PlayerSnapshot): void;
 };
@@ -257,9 +267,9 @@ export function createDualSubsSettings(
     },
     getState: () => state,
     getSubTracks: () => subTracks,
-    loadForFile(key) {
+    loadForFile(key, legacyKeys) {
       mediaKey = key;
-      state = loadDualSubsState(storage, key);
+      state = loadDualSubsState(storage, key, legacyKeys);
       notify();
       return state;
     },
@@ -497,6 +507,7 @@ export const dualSubs: PlayerExtension = {
   setup(ctx): Unsubscribe {
     const controller = createDualSubsController(ctx.mpv, ctx.storage);
     let pendingUrl: string | null = null;
+    let pendingLegacyKeys: string[] = [];
 
     const resolveKey = (snapshot?: PlayerSnapshot): string | null => {
       if (pendingUrl == null) return null;
@@ -513,9 +524,10 @@ export const dualSubs: PlayerExtension = {
 
     const stopOpen = ctx.onOpen((info) => {
       pendingUrl = info.url;
-      const key = resolveKey();
+      pendingLegacyKeys = info.legacyKeys ?? [];
+      const key = info.contentKey || resolveKey();
       if (key != null) {
-        controller.settings.loadForFile(key);
+        controller.settings.loadForFile(key, pendingLegacyKeys);
         controller.apply();
       }
     });
@@ -523,7 +535,7 @@ export const dualSubs: PlayerExtension = {
       controller.settings.refreshTracks(snapshot);
       const key = resolveKey(snapshot);
       if (key != null) {
-        controller.settings.loadForFile(key);
+        controller.settings.loadForFile(key, pendingLegacyKeys);
         controller.apply();
       }
     });

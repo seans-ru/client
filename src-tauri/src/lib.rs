@@ -106,6 +106,10 @@ pub fn run() {
             player::player_get_property,
             player::player_set_property,
             player::player_command,
+            player::player_set_hls_bitrate,
+            player::player_add_subtitle,
+            player::player_add_audio,
+            player::player_reload,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Seans")
