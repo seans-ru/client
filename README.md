@@ -101,20 +101,20 @@ Playback uses **in-process libmpv** (not `mpv.exe`, not a sidecar process).
 
 | | |
 |---|---|
-| DLLs | `src-tauri/resources/mpv/` at **build time** via `scripts/fetch-mpv.ps1` |
-| Ship | `bundle.resources`: `resources/mpv/*` → `mpv/` next to `seans.exe` |
-| Load | `LoadLibrary` of the local `libmpv-2.dll` only — never the network |
+| DLLs | `%LOCALAPPDATA%\ru.tedeshi.seans\mpv\` — fetched on first use (`mpv_fetch.rs`) |
+| Ship | Installer contains only `seans.exe` (~7 MB); no bundled DLLs |
+| Load | `LoadLibrary` of the local `libmpv-2.dll` only |
 | Render | mpv `wid` into a Win32 child HWND behind the WebView (overlay HTML controls) |
 | HW decode | `hwdec=auto-safe` (d3d11va / dxva2 / nvdec, soft fallback); active mode shown read-only |
 
 ```powershell
-# Once before the first `tauri dev` / `tauri build` (idempotent, -Force to refresh):
+# Dev builds only (idempotent, -Force to refresh):
 powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1
 ```
 
-The script pins a shinchiro mpv-winbuild-cmp archive (URL + SHA256 in the script) and copies `libmpv-2.dll` plus its dependency DLLs into `src-tauri/resources/mpv/`. Run with `-PrintHash` to (re)compute the archive hash after a trusted download and pin it in the script. If `libmpv-2.dll` is missing at runtime the UI shows «Не найден libmpv-2.dll — пересоберите приложение с scripts/fetch-mpv.ps1» — nothing is downloaded on first launch.
+The script pins a shinchiro mpv-winbuild-cmp archive (URL + SHA256 in the script) and copies `libmpv-2.dll` plus its dependency DLLs into `src-tauri/resources/mpv/` for local development. Production installs download the same pinned archive once on first playback into `%LOCALAPPDATA%\ru.tedeshi.seans\mpv\` (SHA256-verified before install), so updates stay ~7 MB instead of ~40 MB.
 
-AV checklist: no packers, no runtime DLL fetch, nothing written/executed from `%TEMP%`, DLLs are ordinary bundled resources. See `docs/player.md` for the WID/FFI notes.
+AV checklist: no packers, pinned+verified DLL fetch, nothing executed from `%TEMP%`. See `docs/player.md` for the WID/FFI notes.
 
 ## Deep links
 

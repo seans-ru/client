@@ -8,6 +8,15 @@ use tauri::AppHandle;
 
 use super::session::{self, PlayerSnapshot, TrackInfo};
 
+/// Ensure libmpv is present in `%LOCALAPPDATA%`, downloading it on first use.
+/// Safe to call repeatedly — returns immediately once the DLL is in place.
+#[tauri::command]
+pub async fn player_ensure_libmpv(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || super::mpv_fetch::ensure(&app).map(|_| ()))
+        .await
+        .map_err(|e| format!("Сбой задачи загрузки libmpv: {e}"))?
+}
+
 /// Start playback of `url` in the embedded libmpv surface.
 ///
 /// * `start_at` — optional resume position in seconds (M9 history hook).
@@ -16,7 +25,7 @@ use super::session::{self, PlayerSnapshot, TrackInfo};
 /// * `external_audio_urls` — extra audio files (non-embedded tracks, ac3/m4a).
 /// * `max_seekable_sec` — progressive ceiling; seeks are clamped to this.
 #[tauri::command]
-pub fn player_open(
+pub async fn player_open(
     app: AppHandle,
     url: String,
     start_at: Option<f64>,
@@ -27,12 +36,16 @@ pub fn player_open(
     if url.trim().is_empty() {
         return Err(super::ffi::OPEN_FAILED_ERROR.to_string());
     }
-    let parent = match hwnd_hint {
-        Some(h) if h != 0 => h as isize,
-        _ => session::main_window_hwnd(&app)?,
-    };
-    session::set_max_seekable_sec(max_seekable_sec);
-    session::open(app, url, parent, start_at, external_audio_urls.unwrap_or_default())
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = match hwnd_hint {
+            Some(h) if h != 0 => h as isize,
+            _ => session::main_window_hwnd(&app)?,
+        };
+        session::set_max_seekable_sec(max_seekable_sec);
+        session::open(app, url, parent, start_at, external_audio_urls.unwrap_or_default())
+    })
+    .await
+    .map_err(|e| format!("Сбой задачи открытия плеера: {e}"))?
 }
 
 #[tauri::command]

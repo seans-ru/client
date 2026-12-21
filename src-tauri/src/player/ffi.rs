@@ -598,9 +598,16 @@ impl MpvApi {
     }
 }
 
-/// Find the directory that holds `libmpv-2.dll` (bundled next to `seans.exe`).
+/// Find the directory that holds `libmpv-2.dll`.
+///
+/// Order: `%LOCALAPPDATA%\ru.tedeshi.seans\mpv` (runtime-fetched, the normal
+/// install path), then legacy/dev locations next to the exe and in the repo.
 pub fn locate_mpv_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(local) = super::mpv_fetch::local_mpv_dir() {
+        candidates.push(local);
+    }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

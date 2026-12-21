@@ -6,8 +6,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  LIBMPV_DOWNLOAD_EVENT,
   openPlayerUrl,
   playerDestroy,
+  playerEnsureLibmpv,
   playerGetState,
   playerListTracks,
   playerPause,
@@ -22,6 +24,7 @@ import {
   playerSyncSize,
   playerTogglePause,
 } from "./playerApi";
+import type { LibmpvDownloadProgress } from "./playerApi";
 import {
   DEFAULT_SNAPSHOT,
   normalizeSnapshot,
@@ -84,6 +87,37 @@ export function usePlayer(): UsePlayerState {
     maxSeekableSec?: number | null;
   } | null>(null);
 
+  // Surface first-use libmpv download progress inside the loading spinner.
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        unlisten = await listen<LibmpvDownloadProgress>(
+          LIBMPV_DOWNLOAD_EVENT,
+          (event) => {
+            if (cancelled) return;
+            const { downloaded, total } = event.payload;
+            if (total && total > 0) {
+              const pct = Math.min(100, Math.round((downloaded / total) * 100));
+              setWaitMessage(`Загрузка компонентов плеера… ${pct}%`);
+            } else {
+              const mb = (downloaded / (1024 * 1024)).toFixed(1);
+              setWaitMessage(`Загрузка компонентов плеера… ${mb} МБ`);
+            }
+          },
+        );
+      } catch {
+        // Outside Tauri (plain vite) — no download events.
+      }
+      if (cancelled) unlisten?.();
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   const start = useCallback(async (
     url: string,
     options?: {
@@ -103,6 +137,9 @@ export function usePlayer(): UsePlayerState {
     setWaitMessage(null);
     setSnapshot(DEFAULT_SNAPSHOT);
     try {
+      // First use on a fresh install: fetch libmpv into LOCALAPPDATA.
+      await playerEnsureLibmpv();
+      setWaitMessage(null);
       await openPlayerUrl(url, {
         startAt: options?.startAt ?? null,
         externalAudioUrls: options?.externalAudioUrls ?? [],

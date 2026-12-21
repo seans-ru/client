@@ -81,6 +81,7 @@ pub fn run() {
             discord::discord_clear_activity,
             discord::discord_take_pending_join,
             player::player_open,
+            player::player_ensure_libmpv,
             player::player_play,
             player::player_pause,
             player::player_toggle_pause,

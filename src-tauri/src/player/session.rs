@@ -549,7 +549,7 @@ pub fn open(
     // Tear down any previous session *outside* the new one's lock (join-safe).
     destroy();
 
-    let api = super::load_api()?;
+    let api = super::load_api_with_app(Some(&app))?;
     let host = HostWindow::create(parent_hwnd)?;
 
     let handle = unsafe { api.create()? };

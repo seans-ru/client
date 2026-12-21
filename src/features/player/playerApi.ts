@@ -36,6 +36,22 @@ export async function openPlayerUrl(
   });
 }
 
+/**
+ * Ensure libmpv-2.dll is available (downloads to LOCALAPPDATA on first use).
+ * Emits `player://libmpv-download` progress events while fetching.
+ */
+export async function playerEnsureLibmpv(): Promise<void> {
+  await invoke("player_ensure_libmpv");
+}
+
+/** Payload of `player://libmpv-download` while the DLL archive streams in. */
+export type LibmpvDownloadProgress = {
+  downloaded: number;
+  total: number | null;
+};
+
+export const LIBMPV_DOWNLOAD_EVENT = "player://libmpv-download";
+
 export async function playerPlay(): Promise<void> {
   await invoke("player_play");
 }

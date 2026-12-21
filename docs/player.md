@@ -1,7 +1,7 @@
 # Player / libmpv (M7)
 
 In-process playback notes for the Seans Windows client. Product constraints:
-no packers, **no runtime DLL download**, bundled `libmpv-2.dll` only.
+no packers, pinned+verified runtime DLL fetch into LOCALAPPDATA, no packers.
 
 ## Rendering strategy: `wid` (chosen) vs `mpv_render_context`
 
@@ -26,23 +26,24 @@ above the video. `app-fullbleed.player-surface` keeps a transparent background.
 ## DLL layout and loading
 
 ```
-seans.exe
-mpv/libmpv-2.dll      ← bundle.resources: "resources/mpv/*": "mpv/"
-mpv/<ffmpeg deps>.dll
+%LOCALAPPDATA%\ru.tedeshi.seans\mpv\libmpv-2.dll   ← fetched on first use
+%LOCALAPPDATA%\ru.tedeshi.seans\mpv\<ffmpeg deps>.dll
 ```
 
-`scripts/fetch-mpv.ps1` (build/dev time only) downloads a pinned shinchiro
-mpv-winbuild-cmp archive and copies every `*.dll` into
-`src-tauri/resources/mpv/`, normalizing `mpv-2.dll` → `libmpv-2.dll`.
-Idempotent; `-Force` refreshes; `-PrintHash` pins SHA256.
+The installer no longer bundles the DLLs (115 MB would ride along every
+update). On first playback `mpv_fetch.rs` downloads a pinned shinchiro
+archive, verifies SHA256, and extracts every `*.dll` into the per-user data
+dir. `scripts/fetch-mpv.ps1` still populates `src-tauri/resources/mpv/` for
+dev builds.
 
 Runtime load (`src-tauri/src/player/ffi.rs`):
 
-1. `locate_mpv_dir()` probes `exe_dir/mpv`, `exe_dir`, `exe_dir/resources/mpv`,
+1. `locate_mpv_dir()` probes `%LOCALAPPDATA%\ru.tedeshi.seans\mpv` first,
+   then `exe_dir/mpv`, `exe_dir`, `exe_dir/resources/mpv`,
    `cwd/src-tauri/resources/mpv` (dev) for `libmpv-2.dll`.
-2. `libloading::Library::new` on that **local path only** — never a network URL,
-   never `%TEMP%`.
-3. Missing file → «Не найден libmpv-2.dll — пересоберите приложение с scripts/fetch-mpv.ps1».
+2. If missing, `mpv_fetch::ensure()` downloads and verifies the pinned archive
+   (progress via `player://libmpv-download`), then `load_api()` continues.
+3. `libloading::Library::new` on that **local path only** — never a network URL.
 
 ## HW decode
 
