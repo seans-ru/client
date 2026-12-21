@@ -433,7 +433,7 @@ pub fn compute_sha256_file(path: &Path) -> Result<String, String> {
 pub fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
     let expected_trimmed = expected.trim().to_ascii_lowercase();
     if expected_trimmed.is_empty() {
-        return Ok(());
+        return Err("Не задан SHA-256 хэш для проверки архива FFmpeg (авто-скачивание заблокировано до пиннинга контрольной суммы)".to_string());
     }
     let actual = compute_sha256_file(path)?;
     if actual != expected_trimmed {
@@ -634,6 +634,7 @@ mod tests {
 
         let digest = compute_sha256_file(&ff_file).unwrap();
         assert!(verify_sha256(&ff_file, &digest).is_ok());
+        assert!(verify_sha256(&ff_file, "").is_err());
         assert!(verify_sha256(&ff_file, "0000").is_err());
 
         copy_ffmpeg_binaries_from_tree(&tmp.join("pkg"), &dest).unwrap();
