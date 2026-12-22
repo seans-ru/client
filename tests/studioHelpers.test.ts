@@ -326,7 +326,7 @@ describe("studioHelpers", () => {
     const spec = buildStudioJobSpec({
       mediaItemId: "media-1",
       mediaTitle: "Frieren",
-      baseUrl: "https://api.seans.tedeshi.ru",
+      baseUrl: "https://api.seeans.ru",
       authToken: "jwt-tok",
       releaseName: "SubsPlease 1080p",
       releaseGroup: "SubsPlease",

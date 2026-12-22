@@ -119,7 +119,7 @@ Implement **all** of the following. Severity labels match the audit (H = P0 brok
     "host_user_id": "11111111-2222-3333-4444-555555555555",
     "host_id": "11111111-2222-3333-4444-555555555555",
     "task_file_id": "99999999-8888-7777-6666-555555555555",
-    "ws_url": "wss://api.seans.tedeshi.ru/ws/rooms/AB12CD34",
+    "ws_url": "wss://api.seeans.ru/ws/rooms/AB12CD34",
     "is_playing": false,
     "current_position": 0.0,
     "created_at": "2026-09-20T12:00:00+00:00"
@@ -171,7 +171,7 @@ class RoomDetailResponse(BaseModel):
 3. Absolute URL helper (shared with item 6 / M5): add to `app/config.py` a setting, e.g.
 
 ```python
-PUBLIC_API_BASE_URL: str = "https://api.seans.tedeshi.ru"  # no trailing slash
+PUBLIC_API_BASE_URL: str = "https://api.seeans.ru"  # no trailing slash
 ```
 
    Document it in `.env.example`. Helper (e.g. `app/services/rooms.py` or a tiny `app/services/public_url.py`):
@@ -185,7 +185,7 @@ def ws_url_for_room(code: str) -> str:
     return f"{scheme}://{rest}/ws/rooms/{code}"
 ```
 
-   Optional refinement: if `PUBLIC_API_BASE_URL` is empty, derive from `Request.base_url` (then swap `http`→`ws`, `https`→`wss`). Prefer the setting in production (`Caddyfile` fronts the API at `api.seans.tedeshi.ru`).
+   Optional refinement: if `PUBLIC_API_BASE_URL` is empty, derive from `Request.base_url` (then swap `http`→`ws`, `https`→`wss`). Prefer the setting in production (`Caddyfile` fronts the API at `api.seeans.ru`).
 
 **Tests to add** (extend `tests/test_rooms_ws.py` or new `tests/test_rooms_detail.py`):
 
@@ -533,7 +533,7 @@ Covered by the implementation in **item 1 (H3)** — same endpoint, same change.
 {
   "id": "…",
   "code": "AB12CD34",
-  "ws_url": "wss://api.seans.tedeshi.ru/ws/rooms/AB12CD34"
+  "ws_url": "wss://api.seeans.ru/ws/rooms/AB12CD34"
 }
 ```
 
@@ -541,7 +541,7 @@ Covered by the implementation in **item 1 (H3)** — same endpoint, same change.
 
 - Reuse `ws_url_for_room(code)` from item 1 (`app/routers/rooms.py:60`).
 - Same absolute URL string must appear in `GET /api/rooms/{code}` `room.ws_url`.
-- Setting `PUBLIC_API_BASE_URL` in `app/config.py` + `.env.example`; production value `https://api.seans.tedeshi.ru` (see `Caddyfile`).
+- Setting `PUBLIC_API_BASE_URL` in `app/config.py` + `.env.example`; production value `https://api.seeans.ru` (see `Caddyfile`).
 - Document: if a client cannot trust the absolute host (proxied setups), it may still re-derive the WS URL from its own `API_BASE_URL`; both paths must yield the same endpoint.
 
 **Tests:** in room-create test assert `data["ws_url"] == f"{expected_ws_base}/ws/rooms/{code}"` and `data["ws_url"].startswith(("wss://", "ws://"))`.

@@ -53,7 +53,7 @@ describe("HLS playback parsing and mode", () => {
       video: { size_bytes: 0, container: "fmp4", url: null, primary: true },
       hls: {
         asset_id: "asset-7",
-        master_url: "https://api.seans.tedeshi.ru/api/media/m-42/hls/master.m3u8?asset=asset-7&st=tok",
+        master_url: "https://api.seeans.ru/api/media/m-42/hls/master.m3u8?asset=asset-7&st=tok",
         format: "hls",
         token_expires_in: 14400,
         variants: [
@@ -170,7 +170,7 @@ describe("HLS playback parsing and mode", () => {
       ],
       hls: {
         master_url:
-          "https://api.seans.tedeshi.ru/api/media/11111111-1111-1111-1111-111111111111/hls/master.m3u8?asset=33333333-3333-3333-3333-333333333333&st=tok123",
+          "https://api.seeans.ru/api/media/11111111-1111-1111-1111-111111111111/hls/master.m3u8?asset=33333333-3333-3333-3333-333333333333&st=tok123",
         token: "tok123",
         token_expires_in: 14400,
         variants: [
@@ -186,7 +186,7 @@ describe("HLS playback parsing and mode", () => {
           label: "Дубляж",
           is_default: true,
           embedded: false,
-          hls_url: "https://api.seans.tedeshi.ru/api/media/1/hls/audio/ru_dub/index.m3u8?asset=3&st=tok123",
+          hls_url: "https://api.seeans.ru/api/media/1/hls/audio/ru_dub/index.m3u8?asset=3&st=tok123",
           url: null,
         },
       ],
@@ -234,7 +234,7 @@ describe("refreshHlsToken query contract", () => {
             token: "fresh-tok",
             token_expires_in: 14400,
             asset_id: "asset-9",
-            master_url: "https://api.seans.tedeshi.ru/api/media/m-1/hls/master.m3u8?asset=asset-9&st=fresh-tok",
+            master_url: "https://api.seeans.ru/api/media/m-1/hls/master.m3u8?asset=asset-9&st=fresh-tok",
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );

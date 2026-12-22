@@ -9,7 +9,7 @@
 
 ## 1. Контракт бекенда (wire)
 
-**Base:** `https://api.seans.tedeshi.ru` · Auth: `Authorization: Bearer <JWT>` · WS: `/ws/rooms/{code}?token=<JWT>`  
+**Base:** `https://api.seeans.ru` · Auth: `Authorization: Bearer <JWT>` · WS: `/ws/rooms/{code}?token=<JWT>`  
 **Ошибки:** всегда `{"detail": "<string>"}` или 422 `{"detail": [{type, loc, msg, input}]}`.  
 **ID:** UUID-строки. Списки — голые JSON-массивы. Пагинации нет, только `limit`.
 
@@ -113,10 +113,10 @@ WS `/ws/rooms/{code}?token=`:
 
 ## 2. Контракт клиента (как клиент видит API)
 
-**Base:** `https://api.seans.tedeshi.ru` (`VITE_API_BASE_URL`) · `Authorization: Bearer <JWT>`  
+**Base:** `https://api.seeans.ru` (`VITE_API_BASE_URL`) · `Authorization: Bearer <JWT>`  
 **Ошибки:** клиент парсит `message` → `error` (**не `detail`**).  
 **Числа:** `toNumber()` принимает number | numeric string.  
-**Login:** web OAuth `https://seans.tedeshi.ru/auth?redirect_uri&state` → `seans://auth/callback?access_token&state`. Пароли в клиент не вводятся.
+**Login:** web OAuth `https://seeans.ru/auth?redirect_uri&state` → `seans://auth/callback?access_token&state`. Пароли в клиент не вводятся.
 
 Клиентские обёртки: `src/api/endpoints.ts` (20 REST + WS).  
 Типы: `src/api/types.ts`, `src/api/playback.ts`, нормализация `src/api/parsing.ts`.

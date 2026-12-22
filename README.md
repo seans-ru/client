@@ -1,6 +1,6 @@
 # Seans Client
 
-Native Windows desktop client for the [Seans](https://seans.tedeshi.ru) self-hosted media service.
+Native Windows desktop client for the [Seans](https://seeans.ru) self-hosted media service.
 
 Search films (Kinopoisk), pick torrent releases, stream completed files via presigned URLs, and watch together in rooms. **All video playback happens only in this client** (libmpv). The web app is catalog + account.
 
@@ -76,7 +76,7 @@ updates/0.1.47/Seans_0.1.47_x64-setup.exe[.sig]     # NSIS — update payload
 updates/0.1.47/Seans_0.1.47_x64_en-US.msi[.sig]     # MSI — fresh installs
 ```
 
-The client checks `https://seans.tedeshi.ru/updates/latest.json`
+The client checks `https://seeans.ru/updates/latest.json`
 (`src-tauri/tauri.conf.json` → `plugins.updater.endpoints`) and applies the NSIS package through the OS installer after minisign verification against `plugins.updater.pubkey`.
 
 Repository secrets the workflow needs:
@@ -89,7 +89,7 @@ Repository secrets the workflow needs:
 
 S3 target is hardcoded in the workflow: `https://s3.buckets.ru`, bucket `seans-update`, region `ru-1`, path-style. Layout: `updates/latest.json` + `updates/<version>/*`. Two provider quirks are already handled in the workflow: path-style addressing (`aws configure set default.s3.addressing_style path`) and disabled flexible checksums (`AWS_REQUEST_CHECKSUM_CALCULATION=when_required` — the API rejects `aws-chunked` CRC32 trailers with `SignatureDoesNotMatch`).
 
-Serving: the `seans.tedeshi.ru` Caddyfile in `D:\projects\tedeshi\seans` reverse-proxies `https://seans.tedeshi.ru/updates/*` → the bucket's public domain `https://0bff548e3a0fce22fa42f4e3c39da76c.bckt.ru/`. Public reads go through that domain only — the path-style API on `s3.buckets.ru` is auth-only, so no bucket policy is needed (the bucket itself is the public one; the media bucket `seans` stays private). Objects are still minisign-signed by the updater.
+Serving: the `seeans.ru` Caddyfile in `D:\projects\tedeshi\seans` reverse-proxies `https://seeans.ru/updates/*` → the bucket's public domain `https://0bff548e3a0fce22fa42f4e3c39da76c.bckt.ru/`. Public reads go through that domain only — the path-style API on `s3.buckets.ru` is auth-only, so no bucket policy is needed (the bucket itself is the public one; the media bucket `seans` stays private). Objects are still minisign-signed by the updater.
 
 Versioning: committed `version` in `tauri.conf.json` is the `0.1.x` baseline; CI overrides it per build via `tauri build --config '{"version":"0.1.<run_number>"}'`. Run numbers only grow, so every committed build is a valid update for older installs. To cut a `0.2.0` line, bump the baseline in `tauri.conf.json` + `package.json` + `src-tauri/Cargo.toml`.
 
@@ -174,8 +174,8 @@ docs/               # API contract notes, compose specs, AV checklist, player.md
 
 ## API
 
-Base URL: `https://api.seans.tedeshi.ru`  
-OpenAPI: `https://api.seans.tedeshi.ru/openapi.json`  
+Base URL: `https://api.seeans.ru`  
+OpenAPI: `https://api.seeans.ru/openapi.json`  
 Auth: `Authorization: Bearer <JWT>` (stored in Windows Credential Manager via `keyring`).
 
 ## Notes

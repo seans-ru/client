@@ -18,7 +18,7 @@ repository. Re-verify every item before a public release build.
 | 7 | **PE stays Authenticode-signable** | Plain PE (no packer/protector, no overlay obfuscation). `seans.exe` and the NSIS/MSI installers can be signed later with `signtool` without rebuilding. Out of scope for v1: purchasing the certificate. | this checklist, `docs/compose/spec/v1-client.md` (out of scope) |
 | 8 | **Updater does not bypass the OS installer** | `tauri-plugin-updater` downloads the release package from the configured HTTPS endpoint and applies it via the same NSIS/MSI installer the user originally installed with. Updates are not hot-patched into the running EXE and no third-party binary is executed outside the installer chain. | `src-tauri/tauri.conf.json` `plugins.updater`, `src/features/updater/` |
 | 9 | **No obfuscation / anti-debug tricks** | TypeScript is compiled normally (Vite/esbuild minify is standard bundling, not a packer). Rust is LTO-optimized but not obfuscated. No anti-debug, no time bombs, no self-delete. | `vite.config.ts`, `src-tauri/Cargo.toml` |
-| 10 | **HTTPS-only update endpoint** | `plugins.updater.endpoints` is `https://seans.tedeshi.ru/...` (TLS). No plaintext update channels. | `src-tauri/tauri.conf.json` |
+| 10 | **HTTPS-only update endpoint** | `plugins.updater.endpoints` is `https://seeans.ru/...` (TLS). No plaintext update channels. | `src-tauri/tauri.conf.json` |
 | 11 | **Protocol handlers are own-app launchers only** | Two HKCU `Software\Classes` URL protocols, both standard launchers (no service, no hijacking of foreign schemes): `seans` (deep links, registered by `tauri-plugin-deep-link`) and `discord-{APP_ID}` (Discord Join cold-start, a clone of discord-rpc's `Discord_Register` — command is our own exe with `"%1"`). Written on every startup, HKCU only. | `src-tauri/src/discord.rs` `register_discord_launcher`, `src-tauri/src/lib.rs` |
 
 ### Updater note (temp directory and installers)
@@ -92,7 +92,7 @@ before each public release. Fill in the result column.
 | 3 | Copy the built `seans-<version>-x64-setup.exe` (NSIS) into the VM (shared folder / ISO — not a browser download, to isolate SmartScreen) | File present | |
 | 4 | `Get-FileHash seans-*.exe -Algorithm SHA256` and record the hash | Hash recorded for the release notes | |
 | 5 | Run the installer as a normal user | NSIS installs to `%LOCALAPPDATA%\Programs\Seans` (or per-user default); no Defender alert | |
-| 6 | First launch | App opens; login screen; **no** outbound fetch of DLLs (check firewall/procmon if paranoid: only `api.seans.tedeshi.ru` + `seans.tedeshi.ru`/update endpoint) | |
+| 6 | First launch | App opens; login screen; **no** outbound fetch of DLLs (check firewall/procmon if paranoid: only `api.seeans.ru` + `seeans.ru`/update endpoint) | |
 | 7 | Sign in, play a short MKV (HEVC + ASS) and a MP4 (H.264 + AAC) | Playback works; libmpv loaded from install dir `mpv\libmpv-2.dll` (verify in Process Explorer modules) | |
 | 8 | `Get-MpThreatDetection` after the session | No detections | |
 | 9 | Settings → «Проверить обновления» with the endpoint 404 (dev) or a staged update (release) | Dev: silent "no update"/error copy; Release: banner «Доступно обновление», background download, «Перезапустить сейчас» applies and relaunches into the new version | |
@@ -110,7 +110,7 @@ before each public release. Fill in the result column.
    the release key (private half: `keys/tauri-updater.key` locally / the
    `TAURI_SIGNING_PRIVATE_KEY` CI secret — never committed).
 4. Publish the update JSON + artifacts to `updates/` on S3 so
-   `https://seans.tedeshi.ru/updates/latest.json` resolves (done by
+   `https://seeans.ru/updates/latest.json` resolves (done by
    `.github/workflows/build-updates.yml` on every push to main).
 5. Re-run the Defender smoke table above on the signed binaries.
 

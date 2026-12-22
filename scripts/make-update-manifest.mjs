@@ -7,7 +7,7 @@
  *   node scripts/make-update-manifest.mjs \
  *     --version 0.1.47 \
  *     --bundle-dir src-tauri/target/release/bundle \
- *     --base-url https://seans.tedeshi.ru/updates \
+ *     --base-url https://seeans.ru/updates \
  *     --out latest.json
  *
  * The update payload is the NSIS installer (`*-setup.exe`) plus its `.sig`

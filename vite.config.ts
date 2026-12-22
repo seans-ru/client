@@ -34,7 +34,7 @@ export default defineConfig({
     // Plain `npm run dev` (no Tauri): same-origin proxy avoids API CORS.
     proxy: {
       "/api": {
-        target: "https://api.seans.tedeshi.ru",
+        target: "https://api.seeans.ru",
         changeOrigin: true,
       },
     },

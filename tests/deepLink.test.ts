@@ -113,7 +113,7 @@ describe("parseDeepLink", () => {
   });
 
   it("ignores non-seans schemes", () => {
-    expect(parseDeepLink("https://seans.tedeshi.ru/")).toBeNull();
+    expect(parseDeepLink("https://seeans.ru/")).toBeNull();
     expect(parseDeepLink("http://auth/callback")).toBeNull();
     expect(parseDeepLink("file:///C:/Windows")).toBeNull();
   });

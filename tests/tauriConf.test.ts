@@ -66,7 +66,7 @@ describe("tauri.conf.json identity", () => {
     };
     expect(Array.isArray(updater.endpoints)).toBe(true);
     expect(updater.endpoints?.[0]).toBe(
-      "https://seans.tedeshi.ru/updates/latest.json",
+      "https://seeans.ru/updates/latest.json",
     );
     // Pinned release signing key (matches keys/tauri-updater.key, private half in CI secrets).
     expect(typeof updater.pubkey).toBe("string");

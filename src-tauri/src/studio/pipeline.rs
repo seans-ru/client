@@ -2188,7 +2188,7 @@ mod tests {
             job_id: "job_test_secret".into(),
             media_item_id: "m1".into(),
             media_title: "Test".into(),
-            base_url: "https://api.seans.tedeshi.ru".into(),
+            base_url: "https://api.seeans.ru".into(),
             auth_token: "super-secret-jwt-token-never-on-disk".into(),
             release_name: "Test 1080p".into(),
             release_group: "Group".into(),

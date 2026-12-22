@@ -480,7 +480,7 @@ mod tests {
             job_id: "e2e_test".into(),
             media_item_id: "00000000-0000-0000-0000-000000000001".into(),
             media_title: "Synthetic Smoke".into(),
-            base_url: "https://api.seans.tedeshi.ru".into(),
+            base_url: "https://api.seeans.ru".into(),
             auth_token: String::new(),
             release_name: "Synthetic 1080p".into(),
             release_group: "SeansTest".into(),

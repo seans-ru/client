@@ -9,7 +9,7 @@
 export const ROOM_HEARTBEAT_INTERVAL_MS = 7_000;
 
 /** Public web origin used for the share link (not the API host). */
-export const ROOM_SHARE_BASE_URL = "https://seans.tedeshi.ru";
+export const ROOM_SHARE_BASE_URL = "https://seeans.ru";
 
 /** WS close codes from the room contract. */
 export const ROOM_CLOSE_UNAUTHORIZED = 4001;
@@ -89,7 +89,7 @@ export type BuildRoomWsUrlOptions = {
   token?: string | null;
   /** Explicit URL from the API (`room.ws_url`). */
   wsUrl?: string | null;
-  /** Fallback base (`https://api.seans.tedeshi.ru` or `ws://localhost:8000`). */
+  /** Fallback base (`https://api.seeans.ru` or `ws://localhost:8000`). */
   apiBaseUrl?: string;
 };
 
@@ -128,7 +128,7 @@ export function resolveRoomWsUrl(
  */
 export function buildRoomWsUrl(options: BuildRoomWsUrlOptions): string {
   const code = encodeURIComponent(options.code);
-  const apiBase = options.apiBaseUrl ?? "https://api.seans.tedeshi.ru";
+  const apiBase = options.apiBaseUrl ?? "https://api.seeans.ru";
   const resolved = resolveRoomWsUrl(options.wsUrl, apiBase);
   const url =
     resolved ??

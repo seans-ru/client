@@ -1,7 +1,7 @@
 /**
  * Typed Seans API client (M2).
  *
- * Base URL: https://api.seans.tedeshi.ru (override: import.meta.env.VITE_API_BASE_URL)
+ * Base URL: https://api.seeans.ru (override: import.meta.env.VITE_API_BASE_URL)
  * Auth: Authorization: Bearer <JWT> — token comes from Credential Manager via
  * src/api/session.ts and is never persisted from JS.
  *
@@ -15,7 +15,7 @@ import { getSessionToken, setSessionToken } from "./session";
 import { headerBagToRecord } from "../lib/httpLog";
 import { logHttpStart } from "../lib/httpTrace";
 
-const DEFAULT_API_BASE_URL = "https://api.seans.tedeshi.ru";
+const DEFAULT_API_BASE_URL = "https://api.seeans.ru";
 
 const envBase = import.meta.env.VITE_API_BASE_URL;
 
