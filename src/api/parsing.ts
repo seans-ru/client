@@ -257,7 +257,22 @@ export function normalizeHistoryListItem(raw: unknown): HistoryListItem {
   const fileRaw = r.file;
   if (fileRaw !== undefined && fileRaw !== null && typeof fileRaw === "object") {
     const f = asRaw(fileRaw);
-    entry.file = { id: id(f.id), path: str(f.path) };
+    const fileSeason = optNum(f.season);
+    const fileEpisode = optNum(f.episode);
+    entry.file = {
+      id: id(f.id),
+      path: str(f.path),
+      ...(fileSeason !== undefined ? { season: fileSeason } : {}),
+      ...(fileEpisode !== undefined ? { episode: fileEpisode } : {}),
+    };
+    // Backend `GET /api/history` places season/episode on `file` (`HistoryFile`)
+    // rather than top-level fields for legacy entries.
+    if (entry.season === undefined && fileSeason !== undefined) {
+      entry.season = fileSeason;
+    }
+    if (entry.episode === undefined && fileEpisode !== undefined) {
+      entry.episode = fileEpisode;
+    }
   }
   if (entry.season === undefined) {
     const season = optNum(r.season);

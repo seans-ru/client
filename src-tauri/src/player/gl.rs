@@ -434,21 +434,33 @@ impl GlSurface {
         };
         println!("[player] GL version: {version}");
 
-        let fbo_fns = FboFns {
-            gen_framebuffers: api.proc(&[b"glGenFramebuffers\0", b"glGenFramebuffersEXT\0"])?,
-            delete_framebuffers: api.proc(&[
-                b"glDeleteFramebuffers\0",
-                b"glDeleteFramebuffersEXT\0",
-            ])?,
-            bind_framebuffer: api.proc(&[b"glBindFramebuffer\0", b"glBindFramebufferEXT\0"])?,
-            framebuffer_texture_2d: api.proc(&[
-                b"glFramebufferTexture2D\0",
-                b"glFramebufferTexture2DEXT\0",
-            ])?,
-            check_framebuffer_status: api.proc(&[
-                b"glCheckFramebufferStatus\0",
-                b"glCheckFramebufferStatusEXT\0",
-            ])?,
+        let fbo_fns = match (|| -> Result<FboFns, String> {
+            Ok(FboFns {
+                gen_framebuffers: api.proc(&[b"glGenFramebuffers\0", b"glGenFramebuffersEXT\0"])?,
+                delete_framebuffers: api.proc(&[
+                    b"glDeleteFramebuffers\0",
+                    b"glDeleteFramebuffersEXT\0",
+                ])?,
+                bind_framebuffer: api.proc(&[b"glBindFramebuffer\0", b"glBindFramebufferEXT\0"])?,
+                framebuffer_texture_2d: api.proc(&[
+                    b"glFramebufferTexture2D\0",
+                    b"glFramebufferTexture2DEXT\0",
+                ])?,
+                check_framebuffer_status: api.proc(&[
+                    b"glCheckFramebufferStatus\0",
+                    b"glCheckFramebufferStatusEXT\0",
+                ])?,
+            })
+        })() {
+            Ok(fns) => fns,
+            Err(e) => {
+                unsafe {
+                    (api.wgl_make_current)(std::ptr::null_mut(), 0);
+                    (api.wgl_delete_context)(hglrc);
+                    (api.release_dc)(hwnd, hdc);
+                }
+                return Err(e);
+            }
         };
         let pbo_fns = load_optional_pbo(&api);
         let sync_fns = load_optional_sync(&api);
@@ -554,9 +566,11 @@ impl GlSurface {
         unsafe {
             if self.texture != 0 {
                 (api.gl_delete_textures)(1, &self.texture);
+                self.texture = 0;
             }
             if self.fbo != 0 {
                 (fns.delete_framebuffers)(1, &self.fbo);
+                self.fbo = 0;
             }
             let mut tex = 0u32;
             (api.gl_gen_textures)(1, &mut tex);
@@ -589,6 +603,9 @@ impl GlSurface {
             );
             let status = (fns.check_framebuffer_status)(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
+                (fns.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (fns.delete_framebuffers)(1, &fbo);
+                (api.gl_delete_textures)(1, &tex);
                 return Err(format!("gl: FBO incomplete (0x{status:04X})"));
             }
             self.texture = tex;
@@ -770,6 +787,10 @@ impl GlSurface {
                     std::ptr::null_mut(),
                 );
                 if let Some(sync) = &self.sync_fns {
+                    if !self.pbo_fences[cur].is_null() {
+                        (sync.delete_sync)(self.pbo_fences[cur]);
+                        self.pbo_fences[cur] = std::ptr::null_mut();
+                    }
                     let fence = (sync.fence_sync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
                     self.pbo_fences[cur] = fence;
                 }

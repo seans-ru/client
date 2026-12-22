@@ -302,4 +302,113 @@ describe("history labels & targets without /api/library", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("never sends both episode_id and task_file_id together (avoids backend 422)", async () => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith("/api/history")) {
+        return new Response(
+          JSON.stringify({
+            id: "h-2",
+            episode_id: "ep-10",
+            task_file_id: null,
+            position_sec: 50,
+            duration_sec: 1000,
+            completed: false,
+            updated_at: "2026-12-21T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ id: "r-2", code: "ABCD2345", ws_url: "wss://api/ws/rooms/ABCD2345" }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await putHistory({
+        episodeId: "ep-10",
+        taskFileId: 42,
+        positionSec: 50,
+        durationSec: 1000,
+      });
+      await createRoom({ episodeId: "ep-10", taskFileId: 42 });
+
+      const historyBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+      expect(historyBody.episode_id).toBe("ep-10");
+      expect(historyBody.task_file_id).toBeUndefined();
+
+      const roomBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+      expect(roomBody).toEqual({ episode_id: "ep-10" });
+      expect(roomBody.task_file_id).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("extracts season/episode from backend HistoryFile on GET /api/history rows", () => {
+    const [row] = normalizeHistoryList([
+      {
+        history: {
+          id: "h-3",
+          task_file_id: "tf-7",
+          episode_id: null,
+          position_sec: 200,
+          duration_sec: 1200,
+          completed: false,
+          updated_at: "2026-12-21T12:00:00Z",
+        },
+        media: { id: "m-9", title: "Сериал", poster_url: null },
+        file: { id: "tf-7", path: "Show.S02E05.mkv", season: 2, episode: 5 },
+        progress_pct: 16,
+      },
+    ]);
+    expect(row.season).toBe(2);
+    expect(row.episode).toBe(5);
+    expect(formatHistoryEntryTitle(row)).toBe("Сериал · Сезон 2 · Серия 5");
+  });
+
+  it("maps film/series kp_type cleanly for backend GET /api/catalog and filters backend movie/tv items", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        return new Response(JSON.stringify({ items: [], total: 0, limit: 40, offset: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    try {
+      const { fetchCatalog } = await import("../src/api/endpoints");
+      await fetchCatalog({ scope: "public", kpType: "film" });
+      await fetchCatalog({ scope: "public", kpType: "series" });
+      await fetchCatalog({ scope: "public", kpType: "anime" });
+
+      expect(new URL(calls[0]).searchParams.get("kp_type")).toBe("movie");
+      expect(new URL(calls[1]).searchParams.get("kp_type")).toBe("tv");
+      expect(new URL(calls[2]).searchParams.get("kp_type")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const backendMovie = normalizeCatalogItem({
+      id: "m-real-1",
+      title: "Матрица",
+      kp_type: "movie",
+      hls_ready: true,
+      max_quality: "1080p",
+      has_preview: true,
+      available_episode_count: 1,
+    });
+    expect(formatKpType("tv")).toBe("Сериал");
+    expect(formatKpType("movie")).toBe("Фильм");
+    expect(filterCatalogItems([backendMovie], { kpType: "film" })).toEqual([backendMovie]);
+    const playAct = catalogItemPlayAction(backendMovie);
+    expect(playAct.kind).toBe("play");
+    expect(playAct.href).toBe("#/player/source/m-real-1");
+  });
 });

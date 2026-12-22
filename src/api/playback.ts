@@ -269,7 +269,7 @@ function flagList(value: unknown): PlaybackAudioFlag[] {
 export function normalizePlaybackAudioTrack(raw: unknown): PlaybackAudioTrack {
   const r = asRaw(raw);
   const track: PlaybackAudioTrack = {
-    id: id(r.id),
+    id: id(r.id ?? r.slug),
     language: str(r.language).toLowerCase(),
     flags: flagList(r.flags),
     // Missing `embedded` is treated as in-container (the common case).
@@ -298,25 +298,42 @@ export function normalizePlaybackSubtitleTrack(
   raw: unknown,
 ): PlaybackSubtitleTrack {
   const r = asRaw(raw);
+  const assUrl = strOrNull(r.ass_url);
+  const srtUrl = strOrNull(r.srt_url);
+  const vttUrl = strOrNull(r.vtt_url);
+  const rawUrl = strOrNull(r.url) ?? assUrl ?? vttUrl ?? srtUrl;
+  // Backend HLS playback (`media_catalog.py`) returns external subtitle tracks
+  // with `ass_url`/`vtt_url`/`srt_url`/`url` and omits `embedded` — those are
+  // external files (`embedded: false`). Only treat as embedded when no external
+  // URL is supplied or `embedded` is explicitly truthy.
+  const embedded =
+    r.embedded === undefined ? !rawUrl : bool(r.embedded, !rawUrl);
   const track: PlaybackSubtitleTrack = {
     id: id(r.id ?? r.slug),
     language: str(r.language ?? r.lang).toLowerCase(),
-    embedded: r.embedded === undefined ? true : bool(r.embedded, true),
+    embedded,
   };
   const title = strOrNull(r.title);
   if (title !== undefined) track.title = title;
   const label = strOrNull(r.label);
   if (label !== undefined) track.label = label;
-  const url = strOrNull(r.url ?? r.ass_url ?? r.srt_url ?? r.vtt_url);
-  if (url !== undefined) track.url = url;
+  if (rawUrl !== undefined) track.url = rawUrl;
   const idx = optNum(r.track_index ?? r.index);
   if (idx !== undefined) track.track_index = idx;
   const mpvId = optNum(r.mpv_track_id);
   if (mpvId !== undefined) track.mpv_track_id = mpvId;
   const hlsId = strOrNull(r.hls_track_id ?? r.slug);
   if (hlsId !== undefined) track.hls_track_id = hlsId;
-  const format = strOrNull(r.format);
-  if (format !== undefined) track.format = format.toLowerCase();
+  const explicitFormat = strOrNull(r.format);
+  if (explicitFormat !== undefined) {
+    track.format = explicitFormat.toLowerCase();
+  } else if (assUrl && rawUrl === assUrl) {
+    track.format = "ass";
+  } else if (srtUrl && rawUrl === srtUrl) {
+    track.format = "srt";
+  } else if (vttUrl && rawUrl === vttUrl) {
+    track.format = "vtt";
+  }
   if (r.is_forced !== undefined) track.is_forced = bool(r.is_forced, false);
   return track;
 }
@@ -508,6 +525,17 @@ export function normalizePlaybackCatalog(raw: unknown): PlaybackCatalog | undefi
   return catalog;
 }
 
+function extractUrlQueryParam(rawUrl: string | undefined, param: string): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl, "https://placeholder.local");
+    const val = parsed.searchParams.get(param);
+    return val && val.length > 0 ? val : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Map a raw playback payload to `PlaybackResponse` (seans API shape). */
 export function normalizePlayback(raw: unknown): PlaybackResponse {
   const r = asRaw(raw);
@@ -519,6 +547,17 @@ export function normalizePlayback(raw: unknown): PlaybackResponse {
     : r.max_seekable_bytes !== undefined
       ? normalizePlaybackStream(r) // flattened fallback
       : null;
+
+  const hls = normalizePlaybackHls(r.hls);
+  const releaseObj = asRaw(r.release);
+  const releasesList = Array.isArray(r.releases) ? r.releases : [];
+  const firstRelease = releasesList.length > 0 ? asRaw(releasesList[0]) : {};
+  const extractedAssetId =
+    strOrNull(r.asset_id ?? r.assetId) ??
+    strOrNull(releaseObj.asset_id) ??
+    strOrNull(firstRelease.asset_id) ??
+    strOrNull(hls?.asset_id) ??
+    extractUrlQueryParam(hls?.master_url, "asset");
 
   const response: PlaybackResponse = {
     media_id: id(r.media_id ?? r.mediaId ?? r.id),
@@ -543,14 +582,15 @@ export function normalizePlayback(raw: unknown): PlaybackResponse {
 
   const episodeId = strOrNull(r.episode_id ?? r.episodeId);
   if (episodeId !== undefined) response.episode_id = episodeId;
-  const sourceId = strOrNull(r.source_id ?? r.sourceId ?? r.asset_id ?? r.assetId);
+  const sourceId =
+    strOrNull(r.source_id ?? r.sourceId) ?? extractedAssetId;
   if (sourceId !== undefined) response.source_id = sourceId;
-  const assetId = strOrNull(r.asset_id ?? r.assetId);
+  const assetId = extractedAssetId;
   if (assetId !== undefined) response.asset_id = assetId;
   const modeRaw = strOrNull(r.mode)?.toLowerCase();
   if (modeRaw === "hls" || modeRaw === "legacy") response.mode = modeRaw;
-  const hls = normalizePlaybackHls(r.hls);
   if (hls) {
+    if (!hls.asset_id && assetId) hls.asset_id = assetId;
     response.hls = hls;
     if (!response.asset_id && hls.asset_id) response.asset_id = hls.asset_id;
     if (!response.source_id && hls.asset_id) response.source_id = hls.asset_id;

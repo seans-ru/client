@@ -126,11 +126,13 @@ export async function resolveRouteTarget(
       };
     } catch (cause) {
       // Opening a movie directly via `#/player/source/{mediaId}` when resolve 404s.
+      // Do NOT pass `mediaId` back as `sourceId`, otherwise `GET /playback?asset_id={mediaId}`
+      // fails to match `HlsAsset.id` and returns 404.
       if (cause instanceof ApiError && cause.status === 404) {
         return {
           mediaId: route.id,
           episodeId: null,
-          sourceId: route.id,
+          sourceId: null,
           legacyFileId: null,
           season: null,
           episode: null,

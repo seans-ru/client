@@ -142,6 +142,122 @@ describe("HLS playback parsing and mode", () => {
     expect(refreshed.scrub_preview?.atlases[0].url).toBe("https://s3/sprite_000.jpg");
     expect(normalizePlaybackScrubPreview({ atlases: [] })).toBeNull();
   });
+
+  it("matches real seans backend media_catalog.py HLS playback shape (release.asset_id, ass_url without embedded, slug audio)", () => {
+    const pb = normalizePlayback({
+      media_id: "11111111-1111-1111-1111-111111111111",
+      episode_id: "22222222-2222-2222-2222-222222222222",
+      mode: "hls",
+      title: "Frieren",
+      kind: "series",
+      season: 1,
+      episode: 1,
+      duration_ms: 1421000,
+      video: null,
+      stream: null,
+      release: {
+        asset_id: "33333333-3333-3333-3333-333333333333",
+        source: "admin",
+        quality: "1080p",
+      },
+      releases: [
+        {
+          asset_id: "33333333-3333-3333-3333-333333333333",
+          source: "admin",
+          quality: "1080p",
+          is_default: true,
+        },
+      ],
+      hls: {
+        master_url:
+          "https://api.seans.tedeshi.ru/api/media/11111111-1111-1111-1111-111111111111/hls/master.m3u8?asset=33333333-3333-3333-3333-333333333333&st=tok123",
+        token: "tok123",
+        token_expires_in: 14400,
+        variants: [
+          { name: "1080p", width: 1920, height: 1080, bandwidth: 5000000, codecs: "avc1.640028" },
+        ],
+      },
+      audio_tracks: [
+        {
+          id: "a-uuid-1",
+          slug: "ru_dub",
+          language: "ru",
+          flags: ["dub"],
+          label: "Дубляж",
+          is_default: true,
+          embedded: false,
+          hls_url: "https://api.seans.tedeshi.ru/api/media/1/hls/audio/ru_dub/index.m3u8?asset=3&st=tok123",
+          url: null,
+        },
+      ],
+      subtitle_tracks: [
+        {
+          id: "s-uuid-1",
+          slug: "ru_full",
+          language: "ru",
+          flags: [],
+          label: "Русские (полные)",
+          is_default: true,
+          is_forced: false,
+          vtt_url: "https://s3/subtitles.vtt?sig=1",
+          ass_url: "https://s3/subtitles.ass?sig=2",
+          srt_url: null,
+          url: "https://s3/subtitles.ass?sig=2",
+        },
+      ],
+    });
+
+    expect(pb.asset_id).toBe("33333333-3333-3333-3333-333333333333");
+    expect(pb.source_id).toBe("33333333-3333-3333-3333-333333333333");
+    expect(pb.hls?.asset_id).toBe("33333333-3333-3333-3333-333333333333");
+    // Server HLS subtitle omits `embedded` but provides presigned ass_url -> must be external!
+    expect(pb.subtitle_tracks[0].embedded).toBe(false);
+    expect(pb.subtitle_tracks[0].format).toBe("ass");
+    expect(selectExternalSubUrls(pb.subtitle_tracks)).toEqual(["https://s3/subtitles.ass?sig=2"]);
+    expect(pb.audio_tracks[0].hls_track_id).toBe("ru_dub");
+  });
+});
+
+describe("refreshHlsToken query contract", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends asset/episode_id/season/episode as query parameters (not JSON body)", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            token: "fresh-tok",
+            token_expires_in: 14400,
+            asset_id: "asset-9",
+            master_url: "https://api.seans.tedeshi.ru/api/media/m-1/hls/master.m3u8?asset=asset-9&st=fresh-tok",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const { refreshHlsToken } = await import("../src/api/endpoints");
+    const res = await refreshHlsToken("m-1", {
+      assetId: "asset-9",
+      episodeId: "ep-4",
+      season: 2,
+      episode: 4,
+    });
+    expect(res.master_url).toContain("st=fresh-tok");
+    expect(calls).toHaveLength(1);
+    const parsed = new URL(calls[0].url);
+    expect(parsed.pathname).toBe("/api/media/m-1/hls/refresh-token");
+    expect(parsed.searchParams.get("asset")).toBe("asset-9");
+    expect(parsed.searchParams.get("episode_id")).toBe("ep-4");
+    expect(parsed.searchParams.get("season")).toBe("2");
+    expect(parsed.searchParams.get("episode")).toBe("4");
+    expect(calls[0].init?.body).toBeUndefined();
+  });
 });
 
 describe("HlsRefreshController", () => {

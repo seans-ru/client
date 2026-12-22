@@ -162,6 +162,8 @@ export type HistoryMediaSnippet = {
 export type HistoryFileSnippet = {
   id: ApiId;
   path: string;
+  season?: number | null;
+  episode?: number | null;
 };
 
 /**

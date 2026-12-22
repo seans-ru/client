@@ -101,6 +101,8 @@ export async function fetchFreshHlsSource(args: {
     const refreshed = await refreshHlsToken(args.mediaId, {
       assetId: args.assetId,
       episodeId: args.episodeId,
+      season: args.season,
+      episode: args.episode,
     });
     if (refreshed.master_url) {
       return {
@@ -115,12 +117,27 @@ export async function fetchFreshHlsSource(args: {
     // Fall back to full `/playback` refetch on legacy/404 servers.
   }
 
-  const playback: PlaybackResponse = await fetchPlayback(args.mediaId, {
-    episodeId: args.episodeId,
-    assetId: args.assetId,
-    season: args.season,
-    episode: args.episode,
-  });
+  let playback: PlaybackResponse;
+  try {
+    playback = await fetchPlayback(args.mediaId, {
+      episodeId: args.episodeId,
+      assetId: args.assetId,
+      season: args.season,
+      episode: args.episode,
+    });
+  } catch (firstErr) {
+    // If the previously pinned asset_id was deleted/replaced, retry without assetId
+    // so the backend resolves the current active release for this episode.
+    if (args.assetId) {
+      playback = await fetchPlayback(args.mediaId, {
+        episodeId: args.episodeId,
+        season: args.season,
+        episode: args.episode,
+      });
+    } else {
+      throw firstErr;
+    }
+  }
   const masterUrl = playback.hls?.master_url || playback.video.url || "";
   if (!masterUrl) {
     throw new Error("Не удалось обновить ссылку на воспроизведение");

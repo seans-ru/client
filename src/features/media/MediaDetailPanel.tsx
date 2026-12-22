@@ -217,21 +217,19 @@ export function MediaDetailPanel({
 
   const handleCreatePrimaryRoom = useCallback(() => {
     if (!playbackReady?.ready) return;
-    setCreatingRoom(true);
-    setRoomError(null);
-    const episodeId = playbackReady.episodeId;
-    const sourceId = playbackReady.sourceId;
+    const firstEp = episodes.find((ep) => ep.has_primary_video);
+    const episodeId = playbackReady.episodeId ?? (firstEp ? String(firstEp.id) : null);
     const legacyFileId =
       !episodeId && playbackReady.videoUrl ? playbackReady.legacyFileId : null;
+    if (!episodeId && (legacyFileId == null || legacyFileId === "")) {
+      navigate(`#/media/${mediaId}`);
+      return;
+    }
+    setCreatingRoom(true);
+    setRoomError(null);
     void (async () => {
       try {
-        const room = await createRoom(
-          episodeId
-            ? { episodeId }
-            : legacyFileId
-              ? legacyFileId
-              : { sourceId },
-        );
+        const room = await createRoom(episodeId ? { episodeId } : legacyFileId!);
         navigate(`#/room/${room.code}`);
       } catch (cause) {
         setRoomError(
@@ -241,7 +239,7 @@ export function MediaDetailPanel({
         setCreatingRoom(false);
       }
     })();
-  }, [playbackReady]);
+  }, [episodes, mediaId, playbackReady]);
 
   const handleSubmitted = (_review: ReviewResponse) => {
     refresh();

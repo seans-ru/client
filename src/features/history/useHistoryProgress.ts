@@ -89,12 +89,14 @@ export function useHistoryProgress(
       const cur = targetRef.current;
       if (!cur.episodeId && cur.taskFileId == null) return null;
       return {
-        ...(cur.episodeId ? { episodeId: cur.episodeId } : {}),
+        // Backend `HistoryUpsertRequest` requires exactly one of `episode_id` or `task_file_id`.
+        ...(cur.episodeId
+          ? { episodeId: cur.episodeId }
+          : cur.taskFileId != null && cur.taskFileId !== ""
+            ? { taskFileId: cur.taskFileId }
+            : {}),
         ...(cur.sourceId ? { sourceId: cur.sourceId } : {}),
         ...(cur.mediaId != null && cur.mediaId !== "" ? { mediaId: cur.mediaId } : {}),
-        ...(cur.taskFileId != null && cur.taskFileId !== ""
-          ? { taskFileId: cur.taskFileId }
-          : {}),
         positionSec: snapshot.positionSec,
         durationSec: snapshot.durationSec,
       };
@@ -186,12 +188,13 @@ export function useHistoryProgress(
       const cur = targetRef.current;
       if (!cur.episodeId && cur.taskFileId == null) return;
       const payload: HistoryWritePayload = {
-        ...(cur.episodeId ? { episodeId: cur.episodeId } : {}),
+        ...(cur.episodeId
+          ? { episodeId: cur.episodeId }
+          : cur.taskFileId != null && cur.taskFileId !== ""
+            ? { taskFileId: cur.taskFileId }
+            : {}),
         ...(cur.sourceId ? { sourceId: cur.sourceId } : {}),
         ...(cur.mediaId != null && cur.mediaId !== "" ? { mediaId: cur.mediaId } : {}),
-        ...(cur.taskFileId != null && cur.taskFileId !== ""
-          ? { taskFileId: cur.taskFileId }
-          : {}),
         positionSec: last.positionSec,
         durationSec: last.durationSec,
       };

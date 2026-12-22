@@ -311,10 +311,12 @@ export function resolveMpvAudioTrackId(
 
   const wantExternal = isExternalAudioTrack(target);
 
-  // Step 2: exact normalized title / label match (preferring matching external flag).
-  const candidateTitles = [normLabel(target.title), normLabel(target.label)].filter(
-    (v) => v.length > 0,
-  );
+  // Step 2: exact normalized title / label / hls slug match (preferring matching external flag).
+  const candidateTitles = [
+    normLabel(target.title),
+    normLabel(target.label),
+    normLabel(target.hls_track_id),
+  ].filter((v) => v.length > 0);
   if (candidateTitles.length > 0) {
     const exact =
       mpvAudio.find(

@@ -18,16 +18,15 @@ export const KP_TYPE_FILTERS: readonly { value: string; label: string }[] = [
   { value: "anime", label: "Аниме" },
 ];
 
-/** Russian label for Kinopoisk `kp_type` codes. */
+/** Russian label for Kinopoisk `kp_type` codes (supports both client & backend codes). */
 export function formatKpType(kpType: string | null | undefined): string {
   switch (String(kpType ?? "").trim().toLowerCase()) {
     case "film":
     case "movie":
       return "Фильм";
     case "series":
-      return "Сериал";
     case "tv":
-      return "ТВ-шоу";
+      return "Сериал";
     case "anime":
       return "Аниме";
     case "cartoon":
@@ -38,6 +37,14 @@ export function formatKpType(kpType: string | null | undefined): string {
     default:
       return String(kpType);
   }
+}
+
+/** Normalize backend/client `kp_type` aliases so `film`↔`movie` and `series`↔`tv` match cleanly. */
+export function normalizeKpTypeKey(kpType: string | null | undefined): string {
+  const lower = String(kpType ?? "").trim().toLowerCase();
+  if (lower === "film") return "movie";
+  if (lower === "series") return "tv";
+  return lower;
 }
 
 /** Quality / preview / episode badges for a Common Catalog card. */
@@ -76,9 +83,9 @@ export function catalogItemPlayAction(item: CatalogItem): {
   href: string;
   target: OpenPlayerTargetInput | null;
 } {
+  const kpKey = normalizeKpTypeKey(item.kp_type);
   const isMultiEpisodeSeries =
-    String(item.kp_type ?? "").trim().toLowerCase() === "series" &&
-    item.available_episode_count > 1;
+    (kpKey === "tv") && item.available_episode_count > 1;
 
   if (item.hls_ready && !isMultiEpisodeSeries) {
     if (item.first_episode_id) {
@@ -95,18 +102,15 @@ export function catalogItemPlayAction(item: CatalogItem): {
         },
       };
     }
+    const effectiveSourceId = item.source_id ?? String(item.id);
     return {
       kind: "play",
-      href: item.source_id
-        ? ROUTES.playerSource(item.source_id)
-        : ROUTES.media(item.id),
-      target: item.source_id
-        ? {
-            mediaId: item.id,
-            sourceId: item.source_id,
-            legacyFileId: null,
-          }
-        : null,
+      href: ROUTES.playerSource(effectiveSourceId),
+      target: {
+        mediaId: item.id,
+        sourceId: effectiveSourceId,
+        legacyFileId: null,
+      },
     };
   }
 
@@ -123,10 +127,10 @@ export function filterCatalogItems(
   options: { query?: string; kpType?: string } = {},
 ): CatalogItem[] {
   const q = String(options.query ?? "").trim().toLowerCase();
-  const kpType = String(options.kpType ?? "all").trim().toLowerCase();
+  const kpType = normalizeKpTypeKey(options.kpType ?? "all");
   return items.filter((item) => {
     if (kpType && kpType !== "all") {
-      if (String(item.kp_type ?? "").trim().toLowerCase() !== kpType) {
+      if (normalizeKpTypeKey(item.kp_type) !== kpType) {
         return false;
       }
     }

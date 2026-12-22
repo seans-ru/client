@@ -161,8 +161,13 @@ export async function fetchCatalog(
   };
   const q = options.q?.trim();
   if (q) query.q = q;
-  const kpType = options.kpType?.trim();
-  if (kpType && kpType !== "all") query.kp_type = kpType;
+  // Backend `GET /api/catalog` accepts `kp_type` only as `"movie" | "tv"` (422 otherwise).
+  // Client-side-only filters like `"anime"` are filtered in `filterCatalogItems`.
+  const rawKpType = options.kpType?.trim().toLowerCase();
+  if (rawKpType && rawKpType !== "all") {
+    if (rawKpType === "film" || rawKpType === "movie") query.kp_type = "movie";
+    else if (rawKpType === "series" || rawKpType === "tv") query.kp_type = "tv";
+  }
   if (options.sort) query.sort = options.sort;
   const limit = toNumber(options.limit);
   if (limit !== null) query.limit = Math.min(100, Math.max(1, Math.trunc(limit)));
@@ -393,25 +398,35 @@ export async function fetchPlayback(
 }
 
 /**
- * POST /api/media/{id}/hls/refresh-token — issue a fresh 4h `?st=` stream
- * token (and optional refreshed scrub atlases) when mpv reports HTTP 401/403.
+ * POST /api/media/{id}/hls/refresh-token?asset=&episode_id=&season=&episode= —
+ * issue a fresh 4h `?st=` stream token when mpv reports HTTP 401/403.
+ * Backend (`app/routers/hls.py`) reads `asset`, `episode_id`, `season`, `episode`
+ * as query parameters (not a JSON body).
  */
 export async function refreshHlsToken(
   mediaId: string | number,
   options: {
     assetId?: string | null;
     episodeId?: string | null;
+    season?: number | null;
+    episode?: number | null;
     signal?: AbortSignal;
   } = {},
 ): Promise<HlsRefreshTokenResponse> {
   const id = encodeURIComponent(String(mediaId));
-  const body: Record<string, string> = {};
-  if (options.assetId) body.asset_id = options.assetId;
-  if (options.episodeId) body.episode_id = options.episodeId;
+  const query: Record<string, string | number> = {};
+  if (options.assetId) query.asset = options.assetId;
+  if (options.episodeId) query.episode_id = options.episodeId;
+  if (options.season != null && Number.isFinite(options.season)) {
+    query.season = Math.trunc(options.season);
+  }
+  if (options.episode != null && Number.isFinite(options.episode)) {
+    query.episode = Math.trunc(options.episode);
+  }
   return normalizeHlsRefreshToken(
     await request<unknown>(`/api/media/${id}/hls/refresh-token`, {
       method: "POST",
-      body: Object.keys(body).length > 0 ? body : undefined,
+      query: Object.keys(query).length > 0 ? query : undefined,
       signal: options.signal,
     }),
   );
@@ -490,13 +505,20 @@ export async function putHistory(
     position_sec: payload.positionSec,
     duration_sec: payload.durationSec,
   };
-  if (payload.episodeId) body.episode_id = payload.episodeId;
+  // Backend validator (`HistoryUpsertRequest`) requires EXACTLY ONE of
+  // `episode_id` or `task_file_id` (sending both returns HTTP 422).
+  if (payload.episodeId) {
+    body.episode_id = payload.episodeId;
+  } else if (
+    payload.taskFileId !== undefined &&
+    payload.taskFileId !== null &&
+    payload.taskFileId !== ""
+  ) {
+    body.task_file_id = payload.taskFileId;
+  }
   if (payload.sourceId) body.source_id = payload.sourceId;
   if (payload.mediaId !== undefined && payload.mediaId !== null && payload.mediaId !== "") {
     body.media_id = payload.mediaId;
-  }
-  if (payload.taskFileId !== undefined && payload.taskFileId !== null && payload.taskFileId !== "") {
-    body.task_file_id = payload.taskFileId;
   }
   return normalizeHistory(
     await request<unknown>("/api/history", {
@@ -544,11 +566,19 @@ export async function createRoom(
 ): Promise<RoomCreateResponse> {
   const body: Record<string, unknown> = {};
   if (typeof target === "object" && target !== null) {
-    if (target.episodeId) body.episode_id = target.episodeId;
-    if (target.taskFileId !== undefined && target.taskFileId !== null && target.taskFileId !== "") {
+    // Backend validator (`CreateRoomRequest`) requires EXACTLY ONE of
+    // `episode_id` or `task_file_id` (sending both returns HTTP 422).
+    if (target.episodeId) {
+      body.episode_id = target.episodeId;
+    } else if (
+      target.taskFileId !== undefined &&
+      target.taskFileId !== null &&
+      target.taskFileId !== ""
+    ) {
       body.task_file_id = target.taskFileId;
+    } else if (target.sourceId) {
+      body.source_id = target.sourceId;
     }
-    if (target.sourceId) body.source_id = target.sourceId;
   } else {
     body.task_file_id = target;
   }
