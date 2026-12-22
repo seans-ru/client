@@ -605,6 +605,7 @@ export function buildStudioJobSpec(params: {
     keep_10bit_hevc: params.config.keep_10bit_hevc,
     cpu_preset: params.config.cpu_preset,
     segment_duration_sec: params.config.segment_duration_sec,
+    pack_byterange: params.config.pack_byterange,
     audio_bitrate_kbps: params.config.audio_bitrate_kbps,
     encode_concurrency: params.config.encode_concurrency,
     upload_concurrency: params.config.upload_concurrency,

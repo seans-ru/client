@@ -105,7 +105,19 @@ export function EncoderPresetPanel({ store }: { store: StudioStore }) {
                 key={p.id}
                 type="button"
                 className={`studio-mode-card${active ? " studio-mode-card-active" : ""}`}
-                onClick={() => patchConfig({ video_profile: p.id })}
+                onClick={() => {
+                  if (p.id === "hevc") {
+                    const okHevc = (env?.encoders ?? []).filter((e) => e.is_hevc && e.smoke_ok);
+                    const bestHevc = okHevc.find((e) => e.is_gpu) ?? okHevc[0];
+                    patchConfig(
+                      bestHevc
+                        ? { video_profile: p.id, video_encoder: bestHevc.name }
+                        : { video_profile: p.id },
+                    );
+                  } else {
+                    patchConfig({ video_profile: p.id });
+                  }
+                }}
               >
                 <strong>{p.title}</strong>
                 <span>{p.desc}</span>
@@ -113,6 +125,14 @@ export function EncoderPresetPanel({ store }: { store: StudioStore }) {
             );
           })}
         </div>
+
+        {config.video_profile === "hevc" &&
+        !config.video_encoder.startsWith("hevc_") &&
+        config.video_encoder !== "libx265" ? (
+          <p className="hint">
+            Выбран профиль HEVC, но активен H.264 кодер <code>{config.video_encoder}</code> — переключите кодер выше на NVENC HEVC / libx265 либо выберите SDR Standard.
+          </p>
+        ) : null}
 
         {config.video_profile === "anime_10bit" && config.video_encoder.startsWith("hevc_") || config.video_encoder === "libx265" ? (
           <label className="studio-inline-check">
@@ -139,9 +159,10 @@ export function EncoderPresetPanel({ store }: { store: StudioStore }) {
                 patchConfig({ segment_duration_sec: Number(e.target.value) })
               }
             >
-              <option value={2}>2 сек</option>
-              <option value={4}>4 сек (рекомендуется)</option>
+              <option value={4}>4 сек (быстрый seek)</option>
               <option value={6}>6 сек</option>
+              <option value={8}>8 сек (оптимально VOD, рекомендуется)</option>
+              <option value={10}>10 сек (макс. сжатие)</option>
             </select>
           </label>
 
@@ -198,9 +219,11 @@ export function EncoderPresetPanel({ store }: { store: StudioStore }) {
                 patchConfig({ upload_concurrency: Number(e.target.value) })
               }
             >
+              <option value={1}>1 поток (макс. стабильность)</option>
+              <option value={2}>2 потока (оптимально для buckets.ru)</option>
+              <option value={3}>3 потока</option>
               <option value={4}>4 потока</option>
-              <option value={6}>6 потоков (по умолчанию)</option>
-              <option value={8}>8 потоков</option>
+              <option value={6}>6 потоков (быстрый S3)</option>
             </select>
           </label>
 
@@ -220,6 +243,16 @@ export function EncoderPresetPanel({ store }: { store: StudioStore }) {
         </div>
 
         <div className="studio-checks-grid">
+          <label className="studio-inline-check">
+            <input
+              type="checkbox"
+              checked={config.pack_byterange}
+              onChange={(e) =>
+                patchConfig({ pack_byterange: e.target.checked })
+              }
+            />
+            Упаковывать сегменты в #EXT-X-BYTERANGE (в 50–150× меньше файлов в S3, рекомендуется для buckets.ru)
+          </label>
           <label className="studio-inline-check">
             <input
               type="checkbox"

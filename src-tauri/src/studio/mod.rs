@@ -448,7 +448,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
 
         let synth_src = tmp.join("synthetic_ep01.mkv");
-        // Synthesize a 1.2s 640x360 24fps video + stereo 440Hz sine audio in Matroska
+        // Synthesize a 3.0s 640x360 24fps video + stereo 440Hz sine audio in Matroska (2+ segments for 2s HLS)
         let status = Command::new(ffmpeg)
             .args([
                 "-y",
@@ -457,11 +457,11 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=size=640x360:rate=24:duration=1.2",
+                "testsrc=size=640x360:rate=24:duration=3.0",
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "sine=frequency=440:sample_rate=48000:duration=3.0",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -512,6 +512,7 @@ mod tests {
             keep_10bit_hevc: false,
             cpu_preset: "veryfast".into(),
             segment_duration_sec: 2,
+            pack_byterange: true,
             audio_bitrate_kbps: 128,
             encode_concurrency: 1,
             upload_concurrency: 4,
@@ -629,8 +630,12 @@ mod tests {
         let v_m3u8 = fs::read_to_string(work_dir.join("v/240p/index.m3u8")).unwrap();
         assert!(v_m3u8.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
         assert!(v_m3u8.contains("#EXT-X-MAP:URI=\"init.mp4\""));
+        assert!(v_m3u8.contains("#EXT-X-BYTERANGE:"));
         assert!(v_m3u8.contains("seg_00000.m4s"));
         assert!(v_m3u8.contains("#EXT-X-ENDLIST"));
+        assert!(compiled.manifest.variants[0].segment_count >= 2);
+        assert!(work_dir.join("v/240p/seg_00000.m4s").is_file());
+        assert!(!work_dir.join("v/240p/seg_00001.m4s").exists(), "segments must be packed into consolidated chunk");
 
         // Validate audio-only fMP4 track
         assert_eq!(compiled.manifest.audio_tracks.len(), 1);
@@ -819,6 +824,7 @@ mod tests {
             keep_10bit_hevc: false,
             cpu_preset: "veryfast".into(),
             segment_duration_sec: 4,
+            pack_byterange: true,
             audio_bitrate_kbps: 128,
             encode_concurrency: 1,
             upload_concurrency: 2,

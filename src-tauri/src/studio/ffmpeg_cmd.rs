@@ -18,6 +18,7 @@ pub enum VideoProfile {
 }
 
 impl VideoProfile {
+    #[allow(dead_code)]
     pub fn is_hevc(&self) -> bool {
         matches!(self, Self::Hevc)
     }
@@ -93,11 +94,12 @@ pub struct VideoEncodeParams {
     pub has_zscale: bool,
     pub keep_10bit_hevc: bool,
     pub cpu_preset: String,
+    pub src_is_10bit: bool,
 }
 
 /// Compute GOP frame count `ceil(fps * seg_sec)` aligned strictly to segment boundaries.
 pub fn compute_gop_frames(cfr_rational: &str, segment_duration_sec: u32) -> u32 {
-    let seg = segment_duration_sec.clamp(2, 10).max(1);
+    let seg = segment_duration_sec.clamp(2, 12).max(1);
     let fps = super::probe::parse_frame_rate(cfr_rational).unwrap_or(24.0);
     (fps * seg as f64).ceil().max(1.0) as u32
 }
@@ -159,7 +161,7 @@ pub fn build_video_filtergraph(params: &VideoEncodeParams) -> Result<String, Str
                 _ => "smpte2084",
             };
             Ok(format!(
-                "fps={cfr},zscale=w={w}:h={h}:filter=lanczos:tin={tin}:pin=bt2020:min=bt2020nc:rin=limited:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:param=0.3:desat=2,zscale=t=bt709:m=bt709:p=bt709:r=tv:dither=error_diffusion,format={target_pix_fmt},setsar=1"
+                "fps={cfr},zscale=w={w}:h={h}:filter=lanczos:tin={tin}:pin=bt2020:min=bt2020nc:rin=limited:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:param=0.3:desat=2,zscale=t=bt709:m=bt709:p=bt709:r=tv:dither=ordered,format={target_pix_fmt},setsar=1"
             ))
         }
         VideoProfile::Anime10Bit => {
@@ -188,11 +190,13 @@ pub fn build_video_filtergraph(params: &VideoEncodeParams) -> Result<String, Str
         | VideoProfile::Hevc
         | VideoProfile::FastPreview
         | VideoProfile::Single1080p => {
-            if params.has_zscale {
+            // Fast path for standard 8-bit SDR sources: SIMD swscale is 5–10x faster on CPU
+            // than zscale + error_diffusion while producing identical BT.709 yuv420p output.
+            if params.src_is_10bit && params.has_zscale {
                 let dither = if params.keep_10bit_hevc && is_hevc {
                     ""
                 } else {
-                    ":dither=error_diffusion"
+                    ":dither=ordered"
                 };
                 Ok(format!(
                     "fps={cfr},zscale=w={w}:h={h}:filter=lanczos:min=709:pin=709:tin=709:rin=limited:m=709:p=709:t=709:r=tv{dither},format={target_pix_fmt},setsar=1"
@@ -209,7 +213,7 @@ pub fn build_video_filtergraph(params: &VideoEncodeParams) -> Result<String, Str
 /// Build exact argv for encoding one video rung into fMP4 HLS v7 (video-only, timescale=90000).
 pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, String> {
     let filtergraph = build_video_filtergraph(params)?;
-    let seg = params.segment_duration_sec.clamp(2, 6);
+    let seg = params.segment_duration_sec.clamp(2, 12);
     let gop = compute_gop_frames(&params.cfr_rational, seg);
     let rung = &params.rung;
     let encoder = params.encoder;
@@ -282,7 +286,7 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-level:v".into(),
                 level_str,
                 "-preset".into(),
-                "p5".into(),
+                "p4".into(),
                 "-tune".into(),
                 "hq".into(),
                 "-rc".into(),
@@ -302,7 +306,7 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-aq-strength".into(),
                 "8".into(),
                 "-rc-lookahead".into(),
-                "24".into(),
+                "16".into(),
                 "-g".into(),
                 gop.to_string(),
                 "-no-scenecut".into(),
@@ -596,7 +600,7 @@ pub fn build_audio_hls_args(params: &AudioEncodeParams) -> Vec<String> {
     } else {
         1.0
     };
-    let seg = params.segment_duration_sec.clamp(2, 6);
+    let seg = params.segment_duration_sec.clamp(2, 30);
     let bitrate = params.bitrate_kbps.clamp(64, 320);
 
     let mut af_parts = Vec::new();
@@ -625,6 +629,8 @@ pub fn build_audio_hls_args(params: &AudioEncodeParams) -> Vec<String> {
         "-vn".into(),
         "-sn".into(),
         "-dn".into(),
+        "-max_muxing_queue_size".into(),
+        "2048".into(),
         "-af".into(),
         af_parts.join(","),
         "-ac".into(),
@@ -832,7 +838,7 @@ mod tests {
             codec_family: "h264",
         };
 
-        // SDR NVENC
+        // SDR NVENC (8-bit SDR uses fast SIMD scale path)
         let sdr_args = build_video_hls_args(&VideoEncodeParams {
             input_path: "C:/video.mkv".into(),
             out_dir: "C:/tmp/v/1080p".into(),
@@ -841,10 +847,11 @@ mod tests {
             profile: VideoProfile::Sdr,
             hdr_kind: HdrKind::Sdr,
             cfr_rational: "24000/1001".into(),
-            segment_duration_sec: 4,
+            segment_duration_sec: 8,
             has_zscale: true,
             keep_10bit_hevc: false,
             cpu_preset: "medium".into(),
+            src_is_10bit: false,
         })
         .unwrap();
         assert!(sdr_args.windows(2).any(|w| w == ["-hls_segment_type", "fmp4"]));
@@ -853,6 +860,8 @@ mod tests {
         assert!(sdr_args.windows(2).any(|w| w == ["-tag:v", "avc1"]));
         assert!(sdr_args.windows(2).any(|w| w == ["-fps_mode", "cfr"]));
         assert!(sdr_args.windows(2).any(|w| w == ["-progress", "pipe:1"]));
+        let sdr_vf = &sdr_args[sdr_args.iter().position(|a| a == "-vf").unwrap() + 1];
+        assert!(!sdr_vf.contains("zscale"), "8-bit SDR should use fast SIMD scale filter");
 
         // HDR -> SDR fails cleanly without zscale
         let hdr_err = build_video_hls_args(&VideoEncodeParams {
@@ -867,6 +876,7 @@ mod tests {
             has_zscale: false,
             keep_10bit_hevc: false,
             cpu_preset: "medium".into(),
+            src_is_10bit: true,
         });
         assert!(hdr_err.is_err());
 
@@ -883,6 +893,7 @@ mod tests {
             has_zscale: true,
             keep_10bit_hevc: false,
             cpu_preset: "medium".into(),
+            src_is_10bit: true,
         })
         .unwrap();
         let vf_idx = hdr_ok.iter().position(|a| a == "-vf").unwrap();
@@ -902,6 +913,7 @@ mod tests {
             has_zscale: true,
             keep_10bit_hevc: false,
             cpu_preset: "medium".into(),
+            src_is_10bit: true,
         })
         .unwrap();
         let vf_anime = &anime_ok[anime_ok.iter().position(|a| a == "-vf").unwrap() + 1];
@@ -931,6 +943,7 @@ mod tests {
             has_zscale: true,
             keep_10bit_hevc: false,
             cpu_preset: "medium".into(),
+            src_is_10bit: false,
         })
         .unwrap();
         assert!(hevc_ok.windows(2).any(|w| w == ["-tag:v", "hvc1"]));

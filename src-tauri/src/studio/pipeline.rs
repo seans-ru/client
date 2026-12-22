@@ -16,10 +16,11 @@ use super::ffmpeg_cmd::{
 };
 use super::ffmpeg_fetch::{configure_no_window, default_cache_dir, locate_ffmpeg};
 use super::manifest::{
-    compute_variant_bandwidths, finalize_manifest_and_checksums, is_completed_hls_stage,
-    render_master_playlist, HlsManifest, ManifestAudioTrack, ManifestPreview, ManifestSource,
-    ManifestSubtitleFont, ManifestSubtitleTrack, ManifestVariant, MasterPlaylistAudio,
-    MasterPlaylistSubtitle, MasterPlaylistVariant,
+    compute_variant_bandwidths, count_playlist_segments, finalize_manifest_and_checksums,
+    is_completed_hls_stage, pack_hls_stage_byterange, render_master_playlist, HlsManifest,
+    ManifestAudioTrack, ManifestPreview, ManifestSource, ManifestSubtitleFont,
+    ManifestSubtitleTrack, ManifestVariant, MasterPlaylistAudio, MasterPlaylistSubtitle,
+    MasterPlaylistVariant, DEFAULT_PACKED_CHUNK_BYTES,
 };
 use super::probe::{
     cap_ladder, probe_init_segment_in_dir, probe_source, HdrKind, ProbeResult,
@@ -154,6 +155,8 @@ pub struct StudioJobSpec {
     pub cpu_preset: String,
     #[serde(default = "default_seg_sec")]
     pub segment_duration_sec: u32,
+    #[serde(default = "default_true")]
+    pub pack_byterange: bool,
     #[serde(default = "default_audio_kbps")]
     pub audio_bitrate_kbps: u32,
     #[serde(default = "default_one")]
@@ -178,7 +181,7 @@ fn default_cpu_preset() -> String {
     "medium".to_string()
 }
 fn default_seg_sec() -> u32 {
-    4
+    8
 }
 fn default_audio_kbps() -> u32 {
     160
@@ -187,7 +190,7 @@ fn default_one() -> u32 {
     1
 }
 fn default_upload_conc() -> u32 {
-    6
+    2
 }
 fn default_max_cached() -> usize {
     2
@@ -617,9 +620,10 @@ pub fn compile_single_episode(
         1.0
     };
     let duration_ms = (duration_sec * 1000.0).round() as u64;
-    let seg_sec = spec.segment_duration_sec.clamp(2, 6);
+    let seg_sec = spec.segment_duration_sec.clamp(2, 12);
     let encoder = VideoEncoder::from_str_name(&spec.video_encoder);
-    let is_hevc = encoder.is_hevc() || spec.video_profile.is_hevc();
+    // Determine codec family from the actual video encoder so h264_nvenc never gets throttled to HEVC bitrates.
+    let is_hevc = encoder.is_hevc();
     let cfr_rational = match super::ffmpeg_cmd::validate_cfr_rational(&ep.cfr_rational) {
         Ok(valid) => valid,
         Err(_) => v0.suggested_cfr.clone(),
@@ -665,6 +669,7 @@ pub fn compile_single_episode(
                 has_zscale: true,
                 keep_10bit_hevc: spec.keep_10bit_hevc,
                 cpu_preset: spec.cpu_preset.clone(),
+                src_is_10bit: v0.is_10bit,
             })?;
             (callbacks.on_log)(
                 "info",
@@ -695,9 +700,12 @@ pub fn compile_single_episode(
             (callbacks.on_log)("info", &format!("Пропуск готовой ступени v/{} (резюме)", rung.name));
         }
 
-        // Post-probe init.mp4 + seg_00000.m4s for exact RFC 6381 CODECS & RESOLUTION
+        // Post-probe init.mp4 + seg_00000.m4s for exact RFC 6381 CODECS & RESOLUTION (before packing!)
         let fallback_fps = super::probe::parse_frame_rate(&cfr_rational).unwrap_or(v0.fps);
         let init_info = probe_init_segment_in_dir(ffprobe_path, &rung_dir, fallback_fps)?;
+        if spec.pack_byterange {
+            let _ = pack_hls_stage_byterange(&rung_dir, DEFAULT_PACKED_CHUNK_BYTES)?;
+        }
         let stats = dir_segment_stats(&rung_dir)?;
         let (bandwidth, average_bandwidth) = compute_variant_bandwidths(
             stats.total_bytes,
@@ -806,13 +814,18 @@ pub fn compile_single_episode(
             let _ = fs::remove_dir_all(&audio_dir);
             fs::create_dir_all(&audio_dir)
                 .map_err(|e| format!("Не удалось создать каталог a/{slug}: {e}"))?;
+            let audio_seg_sec = if spec.pack_byterange {
+                seg_sec.max(12)
+            } else {
+                seg_sec
+            };
             let args = build_audio_hls_args(&AudioEncodeParams {
                 input_path: audio_src,
                 audio_stream_index: effective_audio_index,
                 out_dir: audio_dir.to_string_lossy().into_owned(),
                 target_duration_sec: duration_sec,
                 bitrate_kbps: kbps,
-                segment_duration_sec: seg_sec,
+                segment_duration_sec: audio_seg_sec,
                 offset_ms: trk.offset_ms,
             });
             (callbacks.on_log)(
@@ -833,6 +846,9 @@ pub fn compile_single_episode(
                 cp.completed_audio_slugs.push(slug.clone());
             }
             (callbacks.on_stage_saved)(cp);
+        }
+        if spec.pack_byterange {
+            let _ = pack_hls_stage_byterange(&audio_dir, DEFAULT_PACKED_CHUNK_BYTES)?;
         }
 
         let stats = dir_segment_stats(&audio_dir)?;
@@ -1266,7 +1282,7 @@ struct StageStats {
 }
 
 fn dir_segment_stats(stage_dir: &Path) -> Result<StageStats, String> {
-    let mut segment_count = 0usize;
+    let mut file_seg_count = 0usize;
     let mut total_bytes = 0u64;
     for entry in fs::read_dir(stage_dir).map_err(|e| format!("Ошибка чтения {stage_dir:?}: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -1276,11 +1292,16 @@ fn dir_segment_stats(stage_dir: &Path) -> Result<StageStats, String> {
             if let Ok(m) = entry.metadata() {
                 total_bytes += m.len();
             }
-            if name.ends_with(".m4s") || name.ends_with(".vtt") && name.starts_with("seg_") {
-                segment_count += 1;
+            if name.ends_with(".m4s") || (name.ends_with(".vtt") && name.starts_with("seg_")) {
+                file_seg_count += 1;
             }
         }
     }
+    // Prefer exact #EXTINF / segment entry count from index.m3u8 so #EXT-X-BYTERANGE playlists
+    // report true HLS segment counts rather than consolidated chunk file counts.
+    let segment_count = count_playlist_segments(stage_dir)
+        .filter(|&c| c > 0)
+        .unwrap_or(file_seg_count);
     Ok(StageStats {
         segment_count,
         total_bytes,
@@ -1698,7 +1719,43 @@ pub fn run_pipeline_job(
                     let mut sid = session_id.ok_or_else(|| "Нет session_id загрузки".to_string())?;
                     let mut aid = asset_id.ok_or_else(|| "Нет asset_id загрузки".to_string())?;
 
+                    let mut manifest_for_commit = compiled.manifest.clone();
+                    if spec_up.pack_byterange {
+                        if let Ok(packed_files) = repack_episode_dir_if_unpacked(&compiled.work_dir) {
+                            if packed_files > 0 {
+                                if let Ok(raw_m) = fs::read_to_string(compiled.work_dir.join("manifest.json")) {
+                                    if let Ok(updated_m) = serde_json::from_str::<HlsManifest>(&raw_m) {
+                                        manifest_for_commit = updated_m;
+                                    }
+                                }
+                                emit_log(
+                                    app_up.as_ref(),
+                                    &spec_up.job_id,
+                                    Some(ep_idx),
+                                    "info",
+                                    &format!(
+                                        "Упакованы сегменты в #EXT-X-BYTERANGE перед загрузкой (обработано дорожек: {packed_files})"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+
                     let ordered = collect_ordered_episode_files(&compiled.work_dir)?;
+                    let total_local_bytes: u64 = ordered.iter().map(|f| f.size_bytes).sum();
+                    emit_log(
+                        app_up.as_ref(),
+                        &spec_up.job_id,
+                        Some(ep_idx),
+                        "info",
+                        &format!(
+                            "Подготовка S3 PUT: {} файлов ({:.1} МБ), потоков: {} (keep-alive + авто-троттлинг)",
+                            ordered.len(),
+                            total_local_bytes as f64 / (1024.0 * 1024.0),
+                            spec_up.upload_concurrency
+                        ),
+                    );
+
                     let mut presign_items: Vec<PresignRequestItem> = ordered
                         .iter()
                         .map(|f| PresignRequestItem {
@@ -1800,7 +1857,9 @@ pub fn run_pipeline_job(
                         pairs.push((local, slot));
                     }
 
-                    let file_name = compiled.manifest.source.filename.clone();
+                    let file_name = manifest_for_commit.source.filename.clone();
+                    let last_cp_flush = Arc::new(Mutex::new(Instant::now()));
+                    let last_cp_flush_cb = last_cp_flush.clone();
                     let summary = upload_presigned_batch(
                         &agent_up,
                         &pairs,
@@ -1836,6 +1895,15 @@ pub fn run_pipeline_job(
                                     None,
                                     up_prog.lock().ok().and_then(|u| u.clone()),
                                 );
+                            }
+                            if let Ok(mut flush_ts) = last_cp_flush_cb.lock() {
+                                if flush_ts.elapsed() >= Duration::from_secs(3) {
+                                    *flush_ts = Instant::now();
+                                    if let Ok(mut g) = cp_up.lock() {
+                                        g.updated_at = now_iso();
+                                        let _ = save_checkpoint(&g);
+                                    }
+                                }
                             }
                         },
                     );
@@ -1880,7 +1948,7 @@ pub fn run_pipeline_job(
                     // Commit to backend
                     let commit_body = serde_json::json!([{
                         "asset_id": aid,
-                        "manifest": compiled.manifest,
+                        "manifest": manifest_for_commit,
                     }]);
                     emit_log(
                         app_up.as_ref(),
@@ -2417,6 +2485,88 @@ fn dummy_manifest_for_resume(ep: &PipelineEpisodeSpec) -> HlsManifest {
     }
 }
 
+/// If an already-compiled episode directory on disk still contains hundreds/thousands of
+/// individual `.m4s` segment files (e.g. resumed from a pre-byterange checkpoint), pack every
+/// `v/*` and `a/*` stage directory into consolidated `#EXT-X-BYTERANGE` chunks and refresh
+/// `checksums.sha256` and `manifest.json` so upload starts fast without re-encoding.
+pub fn repack_episode_dir_if_unpacked(work_dir: &Path) -> Result<usize, String> {
+    let mut packed_stages = 0usize;
+    for kind in ["v", "a"] {
+        let parent = work_dir.join(kind);
+        let Ok(rd) = fs::read_dir(&parent) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_dir() || !is_completed_hls_stage(&p) {
+                continue;
+            }
+            let m4s_count = fs::read_dir(&p)
+                .ok()
+                .map(|dir| {
+                    dir.flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .map(|n| n.ends_with(".m4s"))
+                                .unwrap_or(false)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if m4s_count > 1 {
+                let _ = pack_hls_stage_byterange(&p, DEFAULT_PACKED_CHUNK_BYTES)?;
+                packed_stages += 1;
+            }
+        }
+    }
+
+    if packed_stages == 0 {
+        return Ok(0);
+    }
+
+    // Rebuild checksums.sha256 and manifest.json against the newly consolidated chunk files.
+    let manifest_path = work_dir.join("manifest.json");
+    if manifest_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(old) = serde_json::from_str::<HlsManifest>(&raw) {
+                let mut variants = old.variants;
+                for v in &mut variants {
+                    let stage = work_dir.join("v").join(&v.name);
+                    if let Ok(st) = dir_segment_stats(&stage) {
+                        v.segment_count = st.segment_count;
+                        v.total_size_bytes = st.total_bytes;
+                    }
+                }
+                let mut audio_tracks = old.audio_tracks;
+                for a in &mut audio_tracks {
+                    let stage = work_dir.join("a").join(&a.slug);
+                    if let Ok(st) = dir_segment_stats(&stage) {
+                        a.segment_count = st.segment_count;
+                        a.total_size_bytes = st.total_bytes;
+                    }
+                }
+                let refreshed = finalize_manifest_and_checksums(
+                    work_dir,
+                    old.source,
+                    old.duration_ms,
+                    old.segment_duration_sec,
+                    variants,
+                    audio_tracks,
+                    old.subtitle_tracks,
+                    old.subtitle_fonts,
+                    old.preview,
+                )?;
+                let bytes = serde_json::to_vec_pretty(&refreshed)
+                    .map_err(|e| format!("Ошибка обновления manifest.json: {e}"))?;
+                super::manifest::write_atomic(&manifest_path, &bytes)?;
+            }
+        }
+    }
+
+    Ok(packed_stages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2443,10 +2593,11 @@ mod tests {
             video_profile: VideoProfile::Sdr,
             keep_10bit_hevc: false,
             cpu_preset: "ultrafast".into(),
-            segment_duration_sec: 4,
+            segment_duration_sec: 8,
+            pack_byterange: true,
             audio_bitrate_kbps: 128,
             encode_concurrency: 1,
-            upload_concurrency: 4,
+            upload_concurrency: 2,
             max_cached_episodes: 1,
             generate_scrub_atlas: true,
             scrub_interval_sec: None,

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Badge, Button, ProgressBar } from "../../../design/primitives";
+import { formatBytes } from "../../../lib/format";
 import {
   formatBitrateKbps,
   formatBytesSpeed,
@@ -150,7 +151,7 @@ export function CompileQueueView({ store }: { store: StudioStore }) {
             <div className="studio-active-head">
               <strong>S3 PUT: {upload.file_name}</strong>
               <Badge tone="accent">
-                {upload.files_done} / {upload.files_total} файлов · {formatBytesSpeed(upload.bytes_per_sec)}
+                {upload.files_done} / {upload.files_total} файлов · {formatBytes(upload.uploaded_bytes)} / {formatBytes(upload.total_bytes)} · {formatBytesSpeed(upload.bytes_per_sec)}
               </Badge>
             </div>
             <ProgressBar

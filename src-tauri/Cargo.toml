@@ -39,6 +39,11 @@ open = "5"
 libloading = "0.8"
 # Progressive playback: fetch S3 segments for the local loopback range server.
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# High-throughput S3 & API uploads in Admin Studio (persistent TLS/HTTP2 keep-alive pool).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
+bytes = "1"
+futures-util = "0.3"
 # M7: runtime fetch of libmpv-2.dll into %LOCALAPPDATA% (no longer bundled).
 sha2 = "0.10"
 sevenz-rust = "0.6"

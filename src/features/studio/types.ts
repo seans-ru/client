@@ -304,6 +304,7 @@ export type EncoderPresetConfig = {
   keep_10bit_hevc: boolean;
   cpu_preset: string;
   segment_duration_sec: number;
+  pack_byterange: boolean;
   audio_bitrate_kbps: number;
   encode_concurrency: number;
   upload_concurrency: number;
@@ -384,6 +385,7 @@ export type StudioJobSpec = {
   keep_10bit_hevc: boolean;
   cpu_preset: string;
   segment_duration_sec: number;
+  pack_byterange: boolean;
   audio_bitrate_kbps: number;
   encode_concurrency: number;
   upload_concurrency: number;

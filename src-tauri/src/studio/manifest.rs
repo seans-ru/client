@@ -10,6 +10,11 @@ use sha2::{Digest, Sha256};
 use super::ffmpeg_fetch::local_studio_state_dir;
 use super::probe::{format_frame_rate, HdrKind};
 
+/// Default maximum consolidated `.m4s` chunk size when packing HLS v7 with `#EXT-X-BYTERANGE`.
+/// Strictly below buckets.ru's 120 MiB single-part PUT ceiling while reducing 14 000+ tiny
+/// segment objects to ~50–150 chunks.
+pub const DEFAULT_PACKED_CHUNK_BYTES: u64 = 48 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestSource {
     pub filename: String,
@@ -352,6 +357,128 @@ pub fn assert_all_files_under_limit(episode_dir: &Path, max_bytes: u64) -> Resul
     Ok(count)
 }
 
+/// Count `#EXTINF` media segment entries in an HLS `index.m3u8` (works for both individual
+/// `seg_*.m4s` playlists and consolidated `#EXT-X-BYTERANGE` playlists).
+pub fn count_playlist_segments(stage_dir: &Path) -> Option<usize> {
+    let text = fs::read_to_string(stage_dir.join("index.m3u8")).ok()?;
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("#EXTINF:") {
+            // Counted via URI line below so both TS and fMP4 are handled uniformly.
+            continue;
+        }
+        if !trimmed.starts_with('#') && !trimmed.eq_ignore_ascii_case("#EXT-X-ENDLIST") {
+            if trimmed.ends_with(".m4s") || trimmed.ends_with(".ts") || trimmed.ends_with(".mp4") {
+                count += 1;
+            }
+        }
+    }
+    Some(count)
+}
+
+/// Pack individual fMP4 `.m4s` segments in `stage_dir` (`v/{rung}` or `a/{slug}`) into one or more
+/// consolidated chunk files (`seg_00000.m4s`, `seg_00001.m4s`, ... each `<= max_chunk_bytes`,
+/// strictly `< 120 MiB`) and rewrite `index.m3u8` with RFC 8216 `#EXT-X-BYTERANGE:<len>@<offset>`.
+///
+/// Returns the number of media segments (`#EXTINF` entries) in the playlist.
+pub fn pack_hls_stage_byterange(stage_dir: &Path, max_chunk_bytes: u64) -> Result<usize, String> {
+    let playlist_path = stage_dir.join("index.m3u8");
+    let init_path = stage_dir.join("init.mp4");
+    if !playlist_path.is_file() || !init_path.is_file() {
+        return Err(format!(
+            "Не найден index.m3u8 или init.mp4 в {stage_dir:?}"
+        ));
+    }
+
+    let text = fs::read_to_string(&playlist_path)
+        .map_err(|e| format!("Не удалось прочитать {playlist_path:?}: {e}"))?;
+
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut segments: Vec<(Option<String>, String)> = Vec::new();
+    let mut pending_extinf: Option<String> = None;
+    let mut saw_byterange = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("#EXTINF:") {
+            pending_extinf = Some(trimmed.to_string());
+        } else if trimmed.starts_with("#EXT-X-BYTERANGE:") {
+            saw_byterange = true;
+        } else if !trimmed.starts_with('#') && trimmed.ends_with(".m4s") {
+            segments.push((pending_extinf.take(), trimmed.to_string()));
+        } else if trimmed == "#EXT-X-ENDLIST" {
+            continue;
+        } else if trimmed.starts_with("#EXT-X-MAP:") {
+            // Re-emit canonical #EXT-X-MAP:URI="init.mp4" right before segment entries.
+            continue;
+        } else {
+            header_lines.push(trimmed.to_string());
+        }
+    }
+
+    if saw_byterange || segments.len() <= 1 {
+        return Ok(segments.len());
+    }
+
+    let chunk_limit = max_chunk_bytes.max(1024).min(100 * 1024 * 1024);
+    let mut out_lines: Vec<String> = header_lines;
+    out_lines.push("#EXT-X-MAP:URI=\"init.mp4\"".to_string());
+
+    let mut chunk_idx: usize = 0;
+    let mut cur_buf: Vec<u8> = Vec::new();
+    let mut cur_chunk_name = format!("seg_{chunk_idx:05}.m4s");
+    let mut created_chunks: BTreeSet<String> = BTreeSet::new();
+    let mut source_seg_names: Vec<String> = Vec::with_capacity(segments.len());
+
+    for (extinf_opt, seg_name) in &segments {
+        let seg_path = stage_dir.join(seg_name);
+        let raw = fs::read(&seg_path)
+            .map_err(|e| format!("Не удалось прочитать сегмент {seg_path:?}: {e}"))?;
+        if cur_buf.len() > 0 && (cur_buf.len() as u64).saturating_add(raw.len() as u64) > chunk_limit {
+            write_atomic(&stage_dir.join(&cur_chunk_name), &cur_buf)?;
+            created_chunks.insert(cur_chunk_name.clone());
+            chunk_idx += 1;
+            cur_buf.clear();
+            cur_chunk_name = format!("seg_{chunk_idx:05}.m4s");
+        }
+        let offset = cur_buf.len() as u64;
+        let len = raw.len() as u64;
+        cur_buf.extend_from_slice(&raw);
+
+        if let Some(ref extinf) = extinf_opt {
+            out_lines.push(extinf.clone());
+        }
+        out_lines.push(format!("#EXT-X-BYTERANGE:{len}@{offset}"));
+        out_lines.push(cur_chunk_name.clone());
+        source_seg_names.push(seg_name.clone());
+    }
+
+    if !cur_buf.is_empty() {
+        write_atomic(&stage_dir.join(&cur_chunk_name), &cur_buf)?;
+        created_chunks.insert(cur_chunk_name);
+    }
+    out_lines.push("#EXT-X-ENDLIST".to_string());
+
+    let rewritten_m3u8 = format!("{}\n", out_lines.join("\n"));
+    write_atomic(&playlist_path, rewritten_m3u8.as_bytes())?;
+
+    // Delete superseded individual segment files only after new playlist and chunks are safely on disk.
+    for old_name in source_seg_names {
+        if !created_chunks.contains(&old_name) {
+            let _ = fs::remove_file(stage_dir.join(&old_name));
+        }
+    }
+
+    Ok(segments.len())
+}
+
 /// Validate that an HLS stage directory (`v/{rung}` or `a/{slug}`) already finished cleanly.
 pub fn is_completed_hls_stage(stage_dir: &Path) -> bool {
     let init_ok = stage_dir.join("init.mp4").is_file();
@@ -589,5 +716,61 @@ mod tests {
         assert!(validate_job_id("a:b").is_err());
         assert!(validate_job_id("a\0b").is_err());
         assert!(checkpoint_file_path("../evil").is_err());
+    }
+
+    #[test]
+    fn packs_hls_stage_into_byterange_chunks_and_passes_completion_check() {
+        let tmp = std::env::temp_dir().join(format!("seans-br-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(tmp.join("init.mp4"), b"INITBYTES").unwrap();
+        for i in 0..5 {
+            let payload = vec![(i + 1) as u8; 1000];
+            fs::write(tmp.join(format!("seg_{i:05}.m4s")), payload).unwrap();
+        }
+        let m3u8 = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-VERSION:7\n",
+            "#EXT-X-TARGETDURATION:4\n",
+            "#EXT-X-MEDIA-SEQUENCE:0\n",
+            "#EXT-X-PLAYLIST-TYPE:VOD\n",
+            "#EXT-X-INDEPENDENT-SEGMENTS\n",
+            "#EXT-X-MAP:URI=\"init.mp4\"\n",
+            "#EXTINF:4.000000,\nseg_00000.m4s\n",
+            "#EXTINF:4.000000,\nseg_00001.m4s\n",
+            "#EXTINF:4.000000,\nseg_00002.m4s\n",
+            "#EXTINF:4.000000,\nseg_00003.m4s\n",
+            "#EXTINF:4.000000,\nseg_00004.m4s\n",
+            "#EXT-X-ENDLIST\n"
+        );
+        fs::write(tmp.join("index.m3u8"), m3u8).unwrap();
+        assert!(is_completed_hls_stage(&tmp));
+
+        // Pack with 2500-byte chunks -> 5x1000B segments should consolidate into 3 chunk files!
+        let seg_count = pack_hls_stage_byterange(&tmp, 2500).unwrap();
+        assert_eq!(seg_count, 5);
+        assert_eq!(count_playlist_segments(&tmp), Some(5));
+        assert!(is_completed_hls_stage(&tmp));
+
+        let packed_m3u8 = fs::read_to_string(tmp.join("index.m3u8")).unwrap();
+        assert!(packed_m3u8.contains("#EXT-X-BYTERANGE:1000@0\nseg_00000.m4s"));
+        assert!(packed_m3u8.contains("#EXT-X-BYTERANGE:1000@1000\nseg_00000.m4s"));
+        assert!(packed_m3u8.contains("#EXT-X-BYTERANGE:1000@0\nseg_00001.m4s"));
+        assert!(packed_m3u8.contains("#EXT-X-BYTERANGE:1000@1000\nseg_00001.m4s"));
+        assert!(packed_m3u8.contains("#EXT-X-BYTERANGE:1000@0\nseg_00002.m4s"));
+        assert!(tmp.join("seg_00000.m4s").is_file());
+        assert!(tmp.join("seg_00001.m4s").is_file());
+        assert!(tmp.join("seg_00002.m4s").is_file());
+        assert!(!tmp.join("seg_00003.m4s").exists());
+        assert!(!tmp.join("seg_00004.m4s").exists());
+        assert_eq!(fs::metadata(tmp.join("seg_00000.m4s")).unwrap().len(), 2000);
+        assert_eq!(fs::metadata(tmp.join("seg_00001.m4s")).unwrap().len(), 2000);
+        assert_eq!(fs::metadata(tmp.join("seg_00002.m4s")).unwrap().len(), 1000);
+
+        // Idempotent when already packed
+        assert_eq!(pack_hls_stage_byterange(&tmp, 2500).unwrap(), 5);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
