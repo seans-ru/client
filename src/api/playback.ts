@@ -108,6 +108,8 @@ export type PlaybackScrubPreview = {
   interval_sec: number;
   count: number;
   atlases: PlaybackScrubAtlas[];
+  vtt_url?: string;
+  poster_url?: string;
 };
 
 export type PlaybackHls = {
@@ -396,6 +398,8 @@ export function normalizePlaybackScrubPreview(
   const rows = Math.max(1, Math.trunc(num(r.rows) || 5));
   const intervalSec = Math.max(0.1, num(r.interval_sec) || 10);
   const count = Math.max(1, Math.trunc(num(r.count ?? r.thumb_count) || atlases.length * cols * rows));
+  const vttUrl = strOrNull(r.vtt_url);
+  const posterUrl = strOrNull(r.poster_url);
   return {
     version: Math.max(1, Math.trunc(num(r.version) || 1)),
     tile_width: tileWidth,
@@ -405,6 +409,8 @@ export function normalizePlaybackScrubPreview(
     interval_sec: intervalSec,
     count,
     atlases,
+    ...(vttUrl !== undefined ? { vtt_url: vttUrl } : {}),
+    ...(posterUrl !== undefined ? { poster_url: posterUrl } : {}),
   };
 }
 
