@@ -82,7 +82,25 @@ export function CatalogManagerPanel() {
     setBusyId(asset.id);
     setError(null);
     try {
-      await deleteAdminMediaAsset(mediaId, asset.id);
+      try {
+        await deleteAdminMediaAsset(mediaId, asset.id);
+      } catch (firstErr) {
+        // Backend returns 409 Conflict when deleting the last active release for an episode
+        // unless `force=true` is explicitly passed (`routers/admin_uploads.py:493-499`).
+        const status =
+          firstErr && typeof firstErr === "object" && "status" in firstErr
+            ? Number((firstErr as { status: unknown }).status)
+            : 0;
+        if (status === 409) {
+          const forceConfirmed = window.confirm(
+            "Это единственный активный HLS-релиз для этой серии. Удалить принудительно?",
+          );
+          if (!forceConfirmed) return;
+          await deleteAdminMediaAsset(mediaId, asset.id, { force: true });
+        } else {
+          throw firstErr;
+        }
+      }
       const fresh = await listAdminMediaAssets(mediaId);
       setAssetsMap((prev) => ({ ...prev, [mediaId]: fresh }));
       await loadList(query);

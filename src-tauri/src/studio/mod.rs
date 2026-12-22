@@ -298,6 +298,10 @@ pub fn studio_start_job(app: AppHandle, mut spec: StudioJobSpec) -> Result<Strin
             .unwrap_or(0);
         spec.job_id = format!("studio_{ts}");
     }
+    manifest::validate_job_id(&spec.job_id)?;
+    if let Some(ref cdir) = spec.cache_dir {
+        pipeline::validate_cache_dir(cdir)?;
+    }
 
     let job_id = spec.job_id.clone();
     let ctrl = JobControl::new();
@@ -329,6 +333,7 @@ pub fn studio_control_job(
     auth_token: Option<String>,
     base_url: Option<String>,
 ) -> Result<(), String> {
+    manifest::validate_job_id(&job_id)?;
     match action.as_str() {
         "pause" => {
             let map = manager()

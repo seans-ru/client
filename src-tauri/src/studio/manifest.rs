@@ -487,10 +487,28 @@ fn format_unix_utc(unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
+/// Validate a studio `job_id` so checkpoint files and cache directories can never escape their roots.
+pub fn validate_job_id(job_id: &str) -> Result<(), String> {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Некорректный job_id студии (пустой или слишком длинный)".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "Небезопасный job_id студии: допускаются только A-Z, a-z, 0-9, '_' и '-'"
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve checkpoint file path under `%LOCALAPPDATA%\ru.tedeshi.seans\studio-state\<job_id>.json`.
-pub fn checkpoint_file_path(job_id: &str) -> PathBuf {
+pub fn checkpoint_file_path(job_id: &str) -> Result<PathBuf, String> {
+    validate_job_id(job_id)?;
     let dir = local_studio_state_dir().unwrap_or_else(|| std::env::temp_dir().join("seans-studio-state"));
-    dir.join(format!("{job_id}.json"))
+    Ok(dir.join(format!("{job_id}.json")))
 }
 
 #[cfg(test)]
@@ -558,5 +576,18 @@ mod tests {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(946_684_800), "2000-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_795_270_800), "2026-11-21T14:20:00Z");
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_job_id() {
+        assert!(validate_job_id("studio_1734567890").is_ok());
+        assert!(validate_job_id("job-abc_123").is_ok());
+        assert!(validate_job_id("").is_err());
+        assert!(validate_job_id("../escape").is_err());
+        assert!(validate_job_id("..\\escape").is_err());
+        assert!(validate_job_id("a/b").is_err());
+        assert!(validate_job_id("a:b").is_err());
+        assert!(validate_job_id("a\0b").is_err());
+        assert!(checkpoint_file_path("../evil").is_err());
     }
 }

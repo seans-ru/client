@@ -105,11 +105,68 @@ pub struct InitSegmentInfo {
     pub rfc6381_codec: String,
 }
 
-/// Run full `ffprobe` inspection plus a 25-second VFR packet timing check.
-pub fn probe_source(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult, String> {
+/// Validate an input media file path against NUL bytes, Windows device paths/names, and non-files.
+pub fn validate_input_file_path(input_path: &Path) -> Result<(), String> {
+    let raw = input_path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("Некорректный путь к исходному файлу".to_string());
+    }
+    let normalized = raw.replace('/', "\\");
+    if normalized.starts_with("\\\\.\\") || normalized.starts_with("\\\\?\\") {
+        return Err(format!("Запрещён путь к устройству Windows: {raw}"));
+    }
+    for comp in input_path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            if let Some(seg) = os.to_str() {
+                if is_windows_reserved_name(seg) {
+                    return Err(format!("Зарезервированное имя устройства Windows в пути: {seg}"));
+                }
+            }
+        }
+    }
     if !input_path.is_file() {
         return Err(format!("Файл не найден: {}", input_path.display()));
     }
+    Ok(())
+}
+
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Run full `ffprobe` inspection plus a 25-second VFR packet timing check.
+pub fn probe_source(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult, String> {
+    validate_input_file_path(input_path)?;
     let size_bytes = fs::metadata(input_path)
         .map_err(|e| format!("Не удалось прочитать размер файла: {e}"))?
         .len();

@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
-/// Pinned BtbN/FFmpeg-Builds Windows x64 GPL archive.
+/// Pinned FFmpeg-Builds Windows x64 GPL shared `.zip` release.
 /// Keep SHA-256 in sync when rotating the pinned build.
-pub const PINNED_FFMPEG_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-30-13-07/ffmpeg-n7.1.1-8-g41b3ed3364-win64-gpl-7.1.1.7z";
-pub const PINNED_FFMPEG_SHA256: &str = "";
+pub const PINNED_FFMPEG_URL: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-22-12-44/ffmpeg-N-130566-g43ba638651-win64-gpl-shared.zip";
+pub const PINNED_FFMPEG_SHA256: &str = "2765d16f165c9701ac8220704cee2f75b65358a100b246bd6263c36bb273f79f";
 
 pub const DOWNLOAD_EVENT: &str = "studio://ffmpeg-download";
 pub const LEGACY_DOWNLOAD_EVENT: &str = "admin://ffmpeg-download";
@@ -190,7 +190,13 @@ pub fn locate_ffmpeg(custom_path: Option<&str>) -> Result<FfmpegPaths, String> {
 
     // 2. Custom path supplied by user
     if let Some(raw) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.contains('\0') {
+            return Err("Некорректный путь к FFmpeg".to_string());
+        }
         let candidate = PathBuf::from(raw);
+        if !candidate.is_absolute() {
+            return Err("Укажите абсолютный путь к ffmpeg или каталогу FFmpeg".to_string());
+        }
         let dir = if candidate.is_file() {
             candidate.parent().map(Path::to_path_buf)
         } else if candidate.is_dir() {
@@ -415,7 +421,19 @@ pub fn run_encoder_smoke_test(
     Err(short.chars().take(180).collect())
 }
 
-/// Verify file SHA-256 against an expected lowercase hex digest.
+/// Validate that an expected SHA-256 digest is a non-empty 64-character hex string (fail-closed).
+pub fn validate_sha256_hex(expected: &str) -> Result<String, String> {
+    let normalized = expected.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("Не задан SHA-256 хэш для проверки архива FFmpeg (авто-скачивание заблокировано до пиннинга контрольной суммы)".to_string());
+    }
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Некорректный формат SHA-256 хэша архива FFmpeg (ожидается 64 hex-символа)".to_string());
+    }
+    Ok(normalized)
+}
+
+/// Compute lowercase hex SHA-256 of a file on disk.
 pub fn compute_sha256_file(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|e| format!("Не удалось открыть файл для SHA-256: {e}"))?;
     let mut hasher = Sha256::new();
@@ -431,10 +449,7 @@ pub fn compute_sha256_file(path: &Path) -> Result<String, String> {
 }
 
 pub fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
-    let expected_trimmed = expected.trim().to_ascii_lowercase();
-    if expected_trimmed.is_empty() {
-        return Err("Не задан SHA-256 хэш для проверки архива FFmpeg (авто-скачивание заблокировано до пиннинга контрольной суммы)".to_string());
-    }
+    let expected_trimmed = validate_sha256_hex(expected)?;
     let actual = compute_sha256_file(path)?;
     if actual != expected_trimmed {
         return Err(format!(
@@ -444,9 +459,15 @@ pub fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensure `ffmpeg` and `ffprobe` exist locally; if missing, download the pinned BtbN `.7z`,
-/// verify SHA-256, extract only `ffmpeg(.exe)` and `ffprobe(.exe)` to `%LOCALAPPDATA%\ru.tedeshi.seans\ffmpeg\`,
-/// and remove temporary files.
+/// Summary of binaries extracted from a verified FFmpeg `.zip` archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFfmpegBins {
+    pub dll_count: usize,
+}
+
+/// Ensure `ffmpeg` and `ffprobe` exist locally; if missing, download the pinned BtbN `.zip`,
+/// verify SHA-256 (fail-closed), extract `ffmpeg(.exe)`, `ffprobe(.exe)` and all `*.dll` from the
+/// same `bin/` directory into `%LOCALAPPDATA%\ru.tedeshi.seans\ffmpeg\`, and remove temporary files.
 pub fn ensure_ffmpeg(app: &AppHandle, custom_path: Option<&str>) -> Result<FfmpegPaths, String> {
     if let Ok(found) = locate_ffmpeg(custom_path) {
         return Ok(found);
@@ -479,18 +500,34 @@ fn emit_download(app: &AppHandle, progress: DownloadProgress) {
 }
 
 fn download_and_extract(app: &AppHandle, dest_dir: &Path, work: &Path) -> Result<(), String> {
+    // Fail closed before any network or filesystem mutation if the pinned digest is missing/invalid.
+    validate_sha256_hex(PINNED_FFMPEG_SHA256)?;
+
     fs::create_dir_all(work).map_err(|e| format!("Не удалось создать temp-каталог FFmpeg: {e}"))?;
-    let archive = work.join("ffmpeg-win64-gpl.7z");
+    let archive = work.join("ffmpeg-win64-gpl-shared.zip");
 
     download_archive(app, &archive, PINNED_FFMPEG_URL)?;
     verify_sha256(&archive, PINNED_FFMPEG_SHA256)?;
-    extract_only_ffmpeg_bins(&archive, dest_dir)?;
+
+    let stage_dir = work.join("stage");
+    let extracted = extract_ffmpeg_from_zip(&archive, &stage_dir)?;
+    if cfg!(windows) && extracted.dll_count == 0 {
+        return Err("В архиве FFmpeg (shared) не найдены DLL-библиотеки рядом с bin/ffmpeg.exe".to_string());
+    }
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Не удалось создать каталог FFmpeg: {e}"))?;
+    copy_dir_files(&stage_dir, dest_dir)?;
 
     let ff = dest_dir.join(exe_name("ffmpeg"));
     let fp = dest_dir.join(exe_name("ffprobe"));
     if !ff.is_file() || !fp.is_file() {
         return Err("ffmpeg/ffprobe не найдены после распаковки архива".to_string());
     }
+
+    // Verify the extracted shared binaries actually load their adjacent DLLs and execute.
+    query_ffmpeg_version(&ff)?;
+    probe_ffprobe_version(&fp)?;
     Ok(())
 }
 
@@ -536,71 +573,186 @@ fn download_archive(app: &AppHandle, path: &Path, url: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn extract_only_ffmpeg_bins(archive: &Path, dest_dir: &Path) -> Result<(), String> {
-    let extract_dir = archive
-        .parent()
-        .ok_or("Внутренняя ошибка: архив без родительского каталога")?
-        .join("extract");
-    fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("Не удалось создать каталог распаковки: {e}"))?;
-
-    sevenz_rust::decompress_file(archive, &extract_dir)
-        .map_err(|e| format!("Не удалось распаковать архив FFmpeg: {e}"))?;
-
-    copy_ffmpeg_binaries_from_tree(&extract_dir, dest_dir)
-}
-
-/// Walk extracted BtbN archive tree and copy only `ffmpeg(.exe)` and `ffprobe(.exe)` into `dest_dir`.
-pub fn copy_ffmpeg_binaries_from_tree(search_dir: &Path, dest_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Не удалось создать каталог FFmpeg: {e}"))?;
-
-    let mut found_ffmpeg: Option<PathBuf> = None;
-    let mut found_ffprobe: Option<PathBuf> = None;
-    let ff_target = exe_name("ffmpeg").to_ascii_lowercase();
-    let fp_target = exe_name("ffprobe").to_ascii_lowercase();
-
-    find_named_files(search_dir, &ff_target, &fp_target, &mut found_ffmpeg, &mut found_ffprobe)?;
-
-    let ff_src = found_ffmpeg.ok_or_else(|| "ffmpeg не найден в распакованном архиве".to_string())?;
-    let fp_src =
-        found_ffprobe.ok_or_else(|| "ffprobe не найден в распакованном архиве".to_string())?;
-
-    fs::copy(&ff_src, dest_dir.join(exe_name("ffmpeg")))
-        .map_err(|e| format!("Не удалось скопировать ffmpeg: {e}"))?;
-    fs::copy(&fp_src, dest_dir.join(exe_name("ffprobe")))
-        .map_err(|e| format!("Не удалось скопировать ffprobe: {e}"))?;
-
-    Ok(())
-}
-
-fn find_named_files(
-    dir: &Path,
-    ff_name: &str,
-    fp_name: &str,
-    ff_out: &mut Option<PathBuf>,
-    fp_out: &mut Option<PathBuf>,
-) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| format!("Ошибка чтения каталога: {e}"))? {
-        let entry = entry.map_err(|e| format!("Ошибка чтения каталога: {e}"))?;
+fn copy_dir_files(src_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(src_dir).map_err(|e| format!("Ошибка чтения каталога распаковки: {e}"))? {
+        let entry = entry.map_err(|e| format!("Ошибка чтения каталога распаковки: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
-            find_named_files(&path, ff_name, fp_name, ff_out, fp_out)?;
-        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            let lower = name.to_ascii_lowercase();
-            if lower == ff_name && ff_out.is_none() {
-                *ff_out = Some(path);
-            } else if lower == fp_name && fp_out.is_none() {
-                *fp_out = Some(path);
-            }
+        if path.is_file() {
+            let name = entry.file_name();
+            fs::copy(&path, dest_dir.join(&name))
+                .map_err(|e| format!("Не удалось скопировать {}: {e}", name.to_string_lossy()))?;
         }
     }
     Ok(())
 }
 
+fn safe_zip_components(raw: &str) -> Result<Vec<String>, String> {
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!("Небезопасный путь в архиве FFmpeg: {raw}"));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.contains(':') || seg.contains('\0') {
+            return Err(format!("Небезопасный путь в архиве FFmpeg: {raw}"));
+        }
+        parts.push(seg.to_string());
+    }
+    Ok(parts)
+}
+
+fn find_bin_dir_in_entries(entries: &[Vec<String>]) -> Result<(Vec<String>, String, String), String> {
+    let primary_ff = exe_name("ffmpeg").to_ascii_lowercase();
+    let primary_fp = exe_name("ffprobe").to_ascii_lowercase();
+
+    let mut candidates = vec![(primary_ff.clone(), primary_fp.clone())];
+    if !cfg!(windows) {
+        candidates.push(("ffmpeg.exe".to_string(), "ffprobe.exe".to_string()));
+    }
+
+    for (ff_name, fp_name) in candidates {
+        let mut ff_dirs: Vec<Vec<String>> = Vec::new();
+        let mut fp_dirs: Vec<Vec<String>> = Vec::new();
+
+        for parts in entries {
+            if parts.is_empty() {
+                continue;
+            }
+            let lower_parts: Vec<String> = parts.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let file = &lower_parts[lower_parts.len() - 1];
+            let dir = lower_parts[..lower_parts.len() - 1].to_vec();
+            if *file == ff_name && !ff_dirs.contains(&dir) {
+                ff_dirs.push(dir.clone());
+            }
+            if *file == fp_name && !fp_dirs.contains(&dir) {
+                fp_dirs.push(dir);
+            }
+        }
+
+        let common: Vec<Vec<String>> = ff_dirs
+            .into_iter()
+            .filter(|d| fp_dirs.contains(d))
+            .collect();
+
+        if !common.is_empty() {
+            let chosen = common
+                .iter()
+                .find(|d| d.last().map(|s| s.as_str()) == Some("bin"))
+                .cloned()
+                .unwrap_or_else(|| common[0].clone());
+            return Ok((chosen, ff_name, fp_name));
+        }
+    }
+
+    Err("В архиве FFmpeg не найдена пара ffmpeg/ffprobe в одном каталоге bin/".to_string())
+}
+
+/// Extract `ffmpeg(.exe)`, `ffprobe(.exe)`, and every `*.dll` from the same `bin/` directory
+/// inside a verified `.zip` archive into `dest_dir`. Unrelated entries are ignored.
+pub fn extract_ffmpeg_from_zip(archive: &Path, dest_dir: &Path) -> Result<ExtractedFfmpegBins, String> {
+    let file = fs::File::open(archive)
+        .map_err(|e| format!("Не удалось открыть архив FFmpeg: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Не удалось прочитать ZIP-архив FFmpeg: {e}"))?;
+
+    let mut parsed_entries: Vec<Vec<String>> = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        let entry = zip
+            .by_index(i)
+            .map_err(|e| format!("Ошибка чтения оглавления ZIP-архива: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|e| format!("Некорректное имя файла в ZIP-архиве: {e}"))?;
+        parsed_entries.push(safe_zip_components(&name)?);
+    }
+
+    let (bin_dir, ff_match_name, fp_match_name) = find_bin_dir_in_entries(&parsed_entries)?;
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Не удалось создать каталог FFmpeg: {e}"))?;
+
+    let mut found_ffmpeg = false;
+    let mut found_ffprobe = false;
+    let mut dll_count = 0usize;
+
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| format!("Ошибка чтения файла в ZIP-архиве: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("Некорректное имя файла в ZIP-архиве: {e}"))?
+            .into_owned();
+        let parts = safe_zip_components(&entry_name)?;
+        if parts.len() != bin_dir.len() + 1 {
+            continue;
+        }
+        let parent_lower: Vec<String> = parts[..bin_dir.len()]
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if parent_lower != bin_dir {
+            continue;
+        }
+
+        let orig_name = &parts[bin_dir.len()];
+        let lower_name = orig_name.to_ascii_lowercase();
+
+        let target_name = if lower_name == ff_match_name {
+            found_ffmpeg = true;
+            exe_name("ffmpeg")
+        } else if lower_name == fp_match_name {
+            found_ffprobe = true;
+            exe_name("ffprobe")
+        } else if lower_name.ends_with(".dll") {
+            dll_count += 1;
+            orig_name.clone()
+        } else {
+            continue;
+        };
+
+        let out_path = dest_dir.join(&target_name);
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|e| format!("Не удалось создать файл {}: {e}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| format!("Не удалось распаковать {target_name}: {e}"))?;
+        out_file
+            .flush()
+            .map_err(|e| format!("Не удалось завершить запись {target_name}: {e}"))?;
+    }
+
+    if !found_ffmpeg || !found_ffprobe {
+        return Err("ffmpeg или ffprobe не удалось извлечь из ZIP-архива FFmpeg".to_string());
+    }
+
+    Ok(ExtractedFfmpegBins { dll_count })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn write_test_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in files {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
 
     #[test]
     fn parses_ffmpeg_filters_and_encoders() {
@@ -618,29 +770,114 @@ mod tests {
     }
 
     #[test]
-    fn verifies_sha256_and_copies_only_target_binaries() {
-        let tmp = std::env::temp_dir().join(format!("seans-ff-test-{}", std::process::id()));
+    fn pinned_ffmpeg_release_constants_are_valid() {
+        assert!(PINNED_FFMPEG_URL.starts_with("https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"));
+        assert!(PINNED_FFMPEG_URL.ends_with("win64-gpl-shared.zip"));
+        let digest = validate_sha256_hex(PINNED_FFMPEG_SHA256).unwrap();
+        assert_eq!(digest, "2765d16f165c9701ac8220704cee2f75b65358a100b246bd6263c36bb273f79f");
+    }
+
+    #[test]
+    fn verifies_sha256_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!("seans-ff-sha-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let src_tree = tmp.join("pkg").join("bin");
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sample = tmp.join("archive.zip");
+        fs::write(&sample, b"hello-ffmpeg-zip").unwrap();
+
+        let digest = compute_sha256_file(&sample).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(verify_sha256(&sample, &digest).is_ok());
+        assert!(verify_sha256(&sample, &digest.to_ascii_uppercase()).is_ok());
+        assert!(verify_sha256(&sample, &format!("  {digest}  ")).is_ok());
+        assert!(verify_sha256(&sample, "").is_err());
+        assert!(verify_sha256(&sample, "   ").is_err());
+        assert!(verify_sha256(&sample, "0000").is_err());
+        assert!(verify_sha256(&sample, &"z".repeat(64)).is_err());
+        assert!(verify_sha256(&sample, &"0".repeat(64)).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_ffmpeg_ffprobe_and_dlls_from_shared_zip_and_ignores_unrelated_files() {
+        let tmp = std::env::temp_dir().join(format!("seans-ff-zip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let archive = tmp.join("ffmpeg-shared.zip");
         let dest = tmp.join("dest");
-        fs::create_dir_all(&src_tree).unwrap();
+        let prefix = "ffmpeg-N-130566-g43ba638651-win64-gpl-shared";
+        let ff_entry = format!("{prefix}/bin/ffmpeg.exe");
+        let fp_entry = format!("{prefix}/bin/ffprobe.exe");
+        let dll_entry = format!("{prefix}/bin/avcodec.dll");
+        let dll2_entry = format!("{prefix}/bin/avformat-62.dll");
+        let ffplay_entry = format!("{prefix}/bin/ffplay.exe");
+        let readme_entry = format!("{prefix}/bin/README.txt");
+        let lib_entry = format!("{prefix}/lib/avcodec.lib");
+        let doc_entry = format!("{prefix}/doc/ffmpeg.html");
+        let stray_dll_entry = format!("{prefix}/other/unrelated.dll");
 
-        let ff_file = src_tree.join(exe_name("ffmpeg"));
-        let fp_file = src_tree.join(exe_name("ffprobe"));
-        let extra_dll = src_tree.join("avcodec.dll");
-        fs::write(&ff_file, b"hello-ffmpeg").unwrap();
-        fs::write(&fp_file, b"hello-ffprobe").unwrap();
-        fs::write(&extra_dll, b"ignore-me").unwrap();
+        write_test_zip(
+            &archive,
+            &[
+                (&ff_entry, b"MZ-ffmpeg-bin"),
+                (&fp_entry, b"MZ-ffprobe-bin"),
+                (&dll_entry, b"MZ-avcodec-dll"),
+                (&dll2_entry, b"MZ-avformat-dll"),
+                (&ffplay_entry, b"MZ-ffplay-unrelated"),
+                (&readme_entry, b"unrelated-readme"),
+                (&lib_entry, b"unrelated-lib"),
+                (&doc_entry, b"unrelated-doc"),
+                (&stray_dll_entry, b"unrelated-outside-bin"),
+            ],
+        );
 
-        let digest = compute_sha256_file(&ff_file).unwrap();
-        assert!(verify_sha256(&ff_file, &digest).is_ok());
-        assert!(verify_sha256(&ff_file, "").is_err());
-        assert!(verify_sha256(&ff_file, "0000").is_err());
+        let sha = compute_sha256_file(&archive).unwrap();
+        assert!(verify_sha256(&archive, &sha).is_ok());
 
-        copy_ffmpeg_binaries_from_tree(&tmp.join("pkg"), &dest).unwrap();
-        assert!(dest.join(exe_name("ffmpeg")).is_file());
-        assert!(dest.join(exe_name("ffprobe")).is_file());
-        assert!(!dest.join("avcodec.dll").exists());
+        let extracted = extract_ffmpeg_from_zip(&archive, &dest).unwrap();
+        assert_eq!(extracted.dll_count, 2);
+        assert_eq!(fs::read(dest.join(exe_name("ffmpeg"))).unwrap(), b"MZ-ffmpeg-bin");
+        assert_eq!(fs::read(dest.join(exe_name("ffprobe"))).unwrap(), b"MZ-ffprobe-bin");
+        assert_eq!(fs::read(dest.join("avcodec.dll")).unwrap(), b"MZ-avcodec-dll");
+        assert_eq!(fs::read(dest.join("avformat-62.dll")).unwrap(), b"MZ-avformat-dll");
+        assert!(!dest.join("ffplay.exe").exists());
+        assert!(!dest.join("README.txt").exists());
+        assert!(!dest.join("avcodec.lib").exists());
+        assert!(!dest.join("ffmpeg.html").exists());
+        assert!(!dest.join("unrelated.dll").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_zip_path_traversal_and_missing_ffprobe() {
+        let tmp = std::env::temp_dir().join(format!("seans-ff-zip-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let evil_zip = tmp.join("evil.zip");
+        write_test_zip(
+            &evil_zip,
+            &[
+                ("pkg/bin/ffmpeg.exe", b"ff"),
+                ("pkg/bin/ffprobe.exe", b"fp"),
+                ("../escape.dll", b"evil"),
+            ],
+        );
+        assert!(extract_ffmpeg_from_zip(&evil_zip, &tmp.join("dest_evil")).is_err());
+
+        let missing_fp_zip = tmp.join("missing-fp.zip");
+        write_test_zip(
+            &missing_fp_zip,
+            &[
+                ("pkg/bin/ffmpeg.exe", b"ff"),
+                ("pkg/bin/avcodec.dll", b"dll"),
+            ],
+        );
+        assert!(extract_ffmpeg_from_zip(&missing_fp_zip, &tmp.join("dest_missing")).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

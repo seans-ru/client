@@ -583,10 +583,9 @@ pub fn compile_single_episode(
     let seg_sec = spec.segment_duration_sec.clamp(2, 6);
     let encoder = VideoEncoder::from_str_name(&spec.video_encoder);
     let is_hevc = encoder.is_hevc() || spec.video_profile.is_hevc();
-    let cfr_rational = if !ep.cfr_rational.trim().is_empty() {
-        ep.cfr_rational.trim().to_string()
-    } else {
-        v0.suggested_cfr.clone()
+    let cfr_rational = match super::ffmpeg_cmd::validate_cfr_rational(&ep.cfr_rational) {
+        Ok(valid) => valid,
+        Err(_) => v0.suggested_cfr.clone(),
     };
 
     // 1. Video ladder (fMP4 HLS v7, video-only)
@@ -1148,7 +1147,7 @@ fn dir_segment_stats(stage_dir: &Path) -> Result<StageStats, String> {
 
 /// Save checkpoint atomically to `%LOCALAPPDATA%\ru.tedeshi.seans\studio-state\<job_id>.json`.
 pub fn save_checkpoint(cp: &JobCheckpoint) -> Result<(), String> {
-    let path = super::manifest::checkpoint_file_path(&cp.job_id);
+    let path = super::manifest::checkpoint_file_path(&cp.job_id)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Не удалось создать studio-state: {e}"))?;
@@ -1159,7 +1158,7 @@ pub fn save_checkpoint(cp: &JobCheckpoint) -> Result<(), String> {
 }
 
 pub fn load_checkpoint(job_id: &str) -> Result<JobCheckpoint, String> {
-    let path = super::manifest::checkpoint_file_path(job_id);
+    let path = super::manifest::checkpoint_file_path(job_id)?;
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Не удалось прочитать чекпоинт {job_id}: {e}"))?;
     serde_json::from_str(&raw).map_err(|e| format!("Некорректный JSON чекпоинта {job_id}: {e}"))
@@ -1300,6 +1299,10 @@ pub fn run_pipeline_job(
     control: JobControl,
     resume_existing: bool,
 ) -> Result<JobRunStatus, String> {
+    super::manifest::validate_job_id(&spec.job_id)?;
+    if let Some(ref cdir) = spec.cache_dir {
+        validate_cache_dir(cdir)?;
+    }
     let ffmpeg_paths = locate_ffmpeg(spec.custom_ffmpeg_path.as_deref())?;
     let ffmpeg_path = PathBuf::from(&ffmpeg_paths.ffmpeg_path);
     let ffprobe_path = PathBuf::from(&ffmpeg_paths.ffprobe_path);
@@ -1659,7 +1662,7 @@ pub fn run_pipeline_job(
                     )?;
 
                     if !spec_up.keep_local_cache {
-                        let _ = fs::remove_dir_all(&compiled.work_dir);
+                        safe_remove_work_dir(&compiled.work_dir);
                     }
                     Ok(())
                 })();
@@ -1725,6 +1728,7 @@ pub fn run_pipeline_job(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .and_then(|s| validate_cache_dir(s).ok().map(|_| s))
         .map(PathBuf::from)
         .unwrap_or_else(default_cache_dir)
         .join(&spec.job_id);
@@ -1936,7 +1940,7 @@ pub fn run_pipeline_job(
                         ep.status = EpisodePipelineStatus::Committed;
                         ep.master_key = Some("master.m3u8".to_string());
                         if !spec.keep_local_cache {
-                            let _ = fs::remove_dir_all(&compiled.work_dir);
+                            safe_remove_work_dir(&compiled.work_dir);
                         }
                         cp.updated_at = now_iso();
                         let _ = save_checkpoint(&cp);
@@ -1971,7 +1975,7 @@ pub fn run_pipeline_job(
                 }
             }
             Err(err) if err == "__SKIPPED__" => {
-                let _ = fs::remove_dir_all(&ep_dir);
+                safe_remove_work_dir(&ep_dir);
                 let snap = {
                     let mut cp = checkpoint_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let ep = &mut cp.episodes[ep_idx];
@@ -2006,7 +2010,7 @@ pub fn run_pipeline_job(
                 break;
             }
             Err(err) => {
-                let _ = fs::remove_dir_all(&ep_dir);
+                safe_remove_work_dir(&ep_dir);
                 let snap = {
                     let mut cp = checkpoint_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let ep = &mut cp.episodes[ep_idx];
@@ -2091,6 +2095,38 @@ pub fn run_pipeline_job(
     Ok(final_cp.status)
 }
 
+/// Validate a caller-supplied local SSD cache directory path (absolute, non-root, no `..` or NUL).
+pub fn validate_cache_dir(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Некорректный путь локального кэша студии".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("Путь кэша студии должен быть абсолютным".to_string());
+    }
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Путь кэша студии не должен содержать '..'".to_string());
+        }
+    }
+    if p.parent().is_none() {
+        return Err("Нельзя использовать корневой каталог в качестве кэша студии".to_string());
+    }
+    Ok(())
+}
+
+/// Remove an episode staging work dir only after confirming it is a real episode output dir.
+fn safe_remove_work_dir(dir: &Path) {
+    let has_marker = dir.join("manifest.json").is_file()
+        || dir.join("master.m3u8").is_file()
+        || dir.join("checksums.sha256").is_file();
+    if !has_marker || dir.parent().is_none() {
+        return;
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn send_with_control(
     tx: &mpsc::SyncSender<CompiledEpisodeOutput>,
     mut item: CompiledEpisodeOutput,
@@ -2139,5 +2175,63 @@ fn dummy_manifest_for_resume(ep: &PipelineEpisodeSpec) -> HlsManifest {
         checksums_sha256: None,
         total_size_bytes: 0,
         files: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_serialization_never_writes_auth_token_to_disk() {
+        let spec = StudioJobSpec {
+            job_id: "job_test_secret".into(),
+            media_item_id: "m1".into(),
+            media_title: "Test".into(),
+            base_url: "https://api.seans.tedeshi.ru".into(),
+            auth_token: "super-secret-jwt-token-never-on-disk".into(),
+            release_name: "Test 1080p".into(),
+            release_group: "Group".into(),
+            publish: true,
+            verify_before_commit: true,
+            skip_existing_in_s3: true,
+            replace_asset_id: None,
+            custom_ffmpeg_path: None,
+            cache_dir: None,
+            keep_local_cache: false,
+            upload_to_s3: true,
+            video_encoder: "libx264".into(),
+            video_profile: VideoProfile::Sdr,
+            keep_10bit_hevc: false,
+            cpu_preset: "ultrafast".into(),
+            segment_duration_sec: 4,
+            audio_bitrate_kbps: 128,
+            encode_concurrency: 1,
+            upload_concurrency: 4,
+            max_cached_episodes: 1,
+            generate_scrub_atlas: true,
+            scrub_interval_sec: None,
+            scrub_format: "jpg".into(),
+            episodes: Vec::new(),
+        };
+        let cp = JobCheckpoint {
+            version: 1,
+            job_id: spec.job_id.clone(),
+            media_item_id: spec.media_item_id.clone(),
+            media_title: spec.media_title.clone(),
+            session_id: None,
+            status: JobRunStatus::Paused,
+            updated_at: now_iso(),
+            spec,
+            episodes: Vec::new(),
+        };
+        let serialized = serde_json::to_string_pretty(&cp).unwrap();
+        assert!(!serialized.contains("super-secret-jwt-token-never-on-disk"));
+        assert!(!serialized.contains("auth_token"));
+
+        assert!(validate_cache_dir("C:\\Temp\\seans-cache").is_ok());
+        assert!(validate_cache_dir("relative/path").is_err());
+        assert!(validate_cache_dir("C:\\Temp\\..\\Windows").is_err());
+        assert!(validate_cache_dir("C:\\").is_err());
     }
 }

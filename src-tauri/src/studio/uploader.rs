@@ -131,6 +131,49 @@ pub struct ExistingCheckResponse {
     pub assets: Vec<ExistingAssetCheckItem>,
 }
 
+/// Validate an API path/query identifier (UUID or safe slug) against URL/path injection.
+pub fn validate_api_id(value: &str, label: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("Некорректный идентификатор {label}"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("Небезопасные символы в {label}"));
+    }
+    Ok(())
+}
+
+/// Redact presigned S3 URL query strings (signatures/credentials) from error messages before
+/// logging or persisting error strings to checkpoint files on disk.
+pub fn redact_presigned_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let url = &tail[..end];
+        if url.contains("X-Amz-Signature=") || url.contains("X-Amz-Credential=") {
+            if let Some(q) = url.find('?') {
+                out.push_str(&url[..q]);
+                out.push_str("?[REDACTED]");
+            } else {
+                out.push_str(url);
+            }
+        } else {
+            out.push_str(url);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Return canonical S3 Content-Type per `spec-hls-compiler.md` §1.4 & `spec-backend.md` §1.3.
 pub fn content_type_for_key(key: &str) -> &'static str {
     let lower = key.to_ascii_lowercase();
@@ -154,6 +197,10 @@ pub fn content_type_for_key(key: &str) -> &'static str {
         "image/png"
     } else if lower.ends_with(".json") {
         "application/json"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else if lower.ends_with(".otf") {
+        "font/otf"
     } else if lower.ends_with(".sha256") {
         "text/plain; charset=utf-8"
     } else {
@@ -312,6 +359,7 @@ pub fn presign_files_batched(
     session_id: &str,
     items: &[PresignRequestItem],
 ) -> Result<HashMap<String, PresignedSlot>, String> {
+    validate_api_id(session_id, "session_id")?;
     let url = format!(
         "{}/api/admin/uploads/{}/presign",
         normalize_base_url(base_url),
@@ -342,12 +390,14 @@ pub fn verify_upload_session(
     session_id: &str,
     asset_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    validate_api_id(session_id, "session_id")?;
     let mut url = format!(
         "{}/api/admin/uploads/{}/verify",
         normalize_base_url(base_url),
         session_id
     );
     if let Some(aid) = asset_id {
+        validate_api_id(aid, "asset_id")?;
         url.push_str(&format!("?asset_id={aid}"));
     }
     let text = agent
@@ -373,6 +423,7 @@ pub fn commit_upload_session(
     publish: bool,
     episodes_payload: serde_json::Value,
 ) -> Result<CommitResponse, String> {
+    validate_api_id(session_id, "session_id")?;
     let url = format!(
         "{}/api/admin/uploads/{}/commit",
         normalize_base_url(base_url),
@@ -395,6 +446,7 @@ pub fn abort_upload_session(
     auth_token: &str,
     session_id: &str,
 ) -> Result<(), String> {
+    validate_api_id(session_id, "session_id")?;
     let url = format!(
         "{}/api/admin/uploads/{}",
         normalize_base_url(base_url),
@@ -417,10 +469,12 @@ pub fn fetch_existing_media_assets(
     auth_token: &str,
     media_id: &str,
 ) -> Result<ExistingCheckResponse, String> {
+    let mid = media_id.trim();
+    validate_api_id(mid, "media_id")?;
     let url = format!(
         "{}/api/admin/media/{}/assets",
         normalize_base_url(base_url),
-        media_id.trim()
+        mid
     );
     let text = api_agent()
         .get(&url)
@@ -438,7 +492,12 @@ pub fn fetch_existing_media_assets(
     let mut out = Vec::new();
     if let Some(episodes) = root.get("episodes").and_then(|v| v.as_array()) {
         for ep in episodes {
-            let ep_id = ep.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ep_id = ep
+                .get("episode_id")
+                .or_else(|| ep.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let season = ep.get("season").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let episode = ep.get("episode").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             if let Some(assets) = ep.get("assets").and_then(|v| v.as_array()) {
@@ -680,7 +739,7 @@ fn put_file_with_retry(
         let (status_opt, err_detail) = match result {
             Ok(_) => (Some(200u16), String::new()),
             Err(ureq::Error::Status(code, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
+                let text = redact_presigned_urls(&resp.into_string().unwrap_or_default());
                 (Some(code), format!("HTTP {code}: {}", text.chars().take(180).collect::<String>()))
             }
             Err(ureq::Error::Transport(t)) => (None, format!("Transport: {t}")),
@@ -755,9 +814,27 @@ mod tests {
         assert_eq!(content_type_for_key("v/240p/seg_00000.m4s"), "video/mp4");
         assert_eq!(content_type_for_key("master.m3u8"), "application/vnd.apple.mpegurl");
         assert_eq!(content_type_for_key("preview/thumbnails.vtt"), "text/vtt; charset=utf-8");
+        assert_eq!(content_type_for_key("subs/fonts/NotoSans.ttf"), "font/ttf");
+        assert_eq!(content_type_for_key("subs/fonts/NotoSans.otf"), "font/otf");
         assert_eq!(cache_control_for_key("manifest.json"), "no-store");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_api_ids_and_redacts_presigned_urls() {
+        assert!(validate_api_id("11111111-2222-3333-4444-555555555555", "asset_id").is_ok());
+        assert!(validate_api_id("local_dry-run", "job").is_ok());
+        assert!(validate_api_id("../evil", "asset_id").is_err());
+        assert!(validate_api_id("a?foo=1", "asset_id").is_err());
+        assert!(validate_api_id("a/b", "asset_id").is_err());
+        assert!(validate_api_id("", "asset_id").is_err());
+
+        let leaked = "403 Forbidden for https://s3.buckets.ru/media/1/seg.m4s?X-Amz-Credential=AKIA&X-Amz-Signature=deadbeef&Expires=123";
+        let clean = redact_presigned_urls(leaked);
+        assert!(!clean.contains("deadbeef"));
+        assert!(!clean.contains("AKIA"));
+        assert!(clean.contains("https://s3.buckets.ru/media/1/seg.m4s?[REDACTED]"));
     }
 
     #[test]

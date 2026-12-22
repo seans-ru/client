@@ -42,6 +42,8 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 # M7: runtime fetch of libmpv-2.dll into %LOCALAPPDATA% (no longer bundled).
 sha2 = "0.10"
 sevenz-rust = "0.6"
+# Admin Studio: extract pinned BtbN FFmpeg shared .zip (deflate via zlib-rs already in lockfile).
+zip = { version = "9.3.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Win32 child window used as the mpv `wid` render target.
 # Registry: discord-{app_id}:// launch registration for the Join button (Discord RPC).
 windows-sys = { version = "0.59", features = [

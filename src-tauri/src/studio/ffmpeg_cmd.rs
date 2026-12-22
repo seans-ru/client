@@ -102,11 +102,35 @@ pub fn compute_gop_frames(cfr_rational: &str, segment_duration_sec: u32) -> u32 
     (fps * seg as f64).ceil().max(1.0) as u32
 }
 
+/// Validate an FFmpeg frame-rate rational string (`24`, `24000/1001`) against filtergraph injection.
+pub fn validate_cfr_rational(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Частота кадров (CFR) не задана".to_string());
+    }
+    let valid_uint = |s: &str, max_len: usize| -> Option<u32> {
+        if s.is_empty() || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok().filter(|&v| v > 0)
+    };
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        if valid_uint(num_s, 6).is_some() && valid_uint(den_s, 6).is_some() {
+            return Ok(format!("{}/{}", num_s, den_s));
+        }
+        return Err(format!("Некорректное значение CFR: {raw}"));
+    }
+    if let Some(val) = valid_uint(trimmed, 6) {
+        return Ok(val.to_string());
+    }
+    Err(format!("Некорректное значение CFR: {raw}"))
+}
+
 /// Build the exact `-vf` filtergraph for a video rung according to `spec-hls-compiler.md` §2.2.
 pub fn build_video_filtergraph(params: &VideoEncodeParams) -> Result<String, String> {
     let w = params.rung.width;
     let h = params.rung.height;
-    let cfr = &params.cfr_rational;
+    let cfr = validate_cfr_rational(&params.cfr_rational)?;
     let is_qsv = matches!(params.encoder, VideoEncoder::H264Qsv | VideoEncoder::HevcQsv);
     let is_hevc = params.encoder.is_hevc();
 
@@ -937,5 +961,16 @@ mod tests {
         assert!(af.contains("apad=whole_dur=1421.482000"));
         assert!(af.contains("atrim=0:1421.482000"));
         assert!(args.windows(2).any(|w| w == ["-hls_segment_type", "fmp4"]));
+    }
+
+    #[test]
+    fn validates_cfr_rational_against_filtergraph_injection() {
+        assert_eq!(validate_cfr_rational("24").unwrap(), "24");
+        assert_eq!(validate_cfr_rational(" 24000/1001 ").unwrap(), "24000/1001");
+        assert!(validate_cfr_rational("").is_err());
+        assert!(validate_cfr_rational("0").is_err());
+        assert!(validate_cfr_rational("24,scale=9999").is_err());
+        assert!(validate_cfr_rational("24/0").is_err());
+        assert!(validate_cfr_rational("24:evil").is_err());
     }
 }

@@ -60,8 +60,10 @@ export type AdminMediaAssetsResponse = {
 };
 
 export type AdminMediaCreateBody = {
-  kp_type: string;
+  kp_type: "movie" | "tv" | string;
   title: string;
+  kp_id?: number | null;
+  tmdb_id?: number | null;
   original_title?: string | null;
   year?: number | null;
   poster_url?: string | null;
@@ -209,17 +211,29 @@ export function normalizeAdminMediaList(raw: unknown): AdminMediaItem[] {
   return [];
 }
 
+function asNamedStrList(value: unknown, key: "name" | "slug"): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((entry) => {
+      if (typeof entry === "string") return entry.trim();
+      const obj = asObj(entry);
+      return asStr(obj[key] ?? obj.name ?? obj.slug).trim();
+    })
+    .filter(Boolean);
+}
+
 export function normalizeAdminMediaAssets(raw: unknown): AdminMediaAssetsResponse {
   const r = asObj(raw);
   const epsRaw = Array.isArray(r.episodes) ? r.episodes : [];
   return {
-    media_item_id: asStr(r.media_item_id ?? r.id),
+    media_item_id: asStr(r.media_item_id ?? r.media_id ?? r.id),
     is_public: asBool(r.is_public),
     episodes: epsRaw.map((epUnknown) => {
       const ep = asObj(epUnknown);
       const assetsRaw = Array.isArray(ep.assets) ? ep.assets : [];
+      const epId = asStr(ep.episode_id ?? ep.id);
       return {
-        id: asStr(ep.id),
+        id: epId,
         season: asNum(ep.season),
         episode: asNum(ep.episode),
         episode_end: toNumber(ep.episode_end),
@@ -228,8 +242,8 @@ export function normalizeAdminMediaAssets(raw: unknown): AdminMediaAssetsRespons
         assets: assetsRaw.map((aUnknown) => {
           const a = asObj(aUnknown);
           return {
-            id: asStr(a.id),
-            episode_id: asStr(a.episode_id ?? ep.id),
+            id: asStr(a.id ?? a.asset_id),
+            episode_id: asStr(a.episode_id ?? epId),
             season: asNum(a.season, asNum(ep.season)),
             episode: asNum(a.episode, asNum(ep.episode)),
             source: asStr(a.source),
@@ -240,11 +254,11 @@ export function normalizeAdminMediaAssets(raw: unknown): AdminMediaAssetsRespons
             is_active: a.is_active === undefined ? true : asBool(a.is_active),
             total_size_bytes: asNum(a.total_size_bytes),
             duration_ms: toNumber(a.duration_ms),
-            variants: asStrList(a.variants),
-            audio_tracks: asStrList(a.audio_tracks),
-            subtitle_tracks: asStrList(a.subtitle_tracks),
+            variants: asNamedStrList(a.variants, "name"),
+            audio_tracks: asNamedStrList(a.audio_tracks, "slug"),
+            subtitle_tracks: asNamedStrList(a.subtitle_tracks, "slug"),
             error: asStrOrNull(a.error),
-            created_at: asStr(a.created_at),
+            created_at: asStr(a.created_at ?? a.published_at),
           };
         }),
       };

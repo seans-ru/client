@@ -71,7 +71,11 @@ pub fn render_thumbnails_vtt(duration_sec: f64, interval_sec: f64, ext: &str) ->
     let int = interval_sec.max(1.0);
     let dur = duration_sec.max(1.0);
     let (thumb_count, sprite_count) = compute_thumb_count(dur, int);
-    let ext_clean = ext.trim_start_matches('.');
+    let ext_clean = if ext.trim_start_matches('.').eq_ignore_ascii_case("webp") {
+        "webp"
+    } else {
+        "jpg"
+    };
 
     let mut vtt = String::from("WEBVTT\n\n");
     for idx in 0..thumb_count {

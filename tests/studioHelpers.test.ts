@@ -344,17 +344,36 @@ describe("studioHelpers", () => {
     expect(media[0].qualities).toEqual(["1080p"]);
 
     const assets = normalizeAdminMediaAssets({
-      media_item_id: "m1",
+      media_id: "m1",
+      title: "Frieren",
       is_public: true,
       episodes: [
         {
-          id: "ep1",
+          episode_id: "ep-uuid-1",
           season: 1,
           episode: 1,
-          assets: [{ id: "a1", status: "ready", quality: "1080p", total_size_bytes: "12345" }],
+          assets: [
+            {
+              id: "a1",
+              status: "ready",
+              quality: "1080p",
+              total_size_bytes: "12345",
+              published_at: "2026-12-21T10:00:00Z",
+              variants: [{ name: "240p", height: 240 }, { name: "1080p", height: 1080 }],
+              audio_tracks: [{ slug: "ru_dub", language: "ru" }],
+              subtitle_tracks: [{ slug: "ru_full", language: "ru" }],
+            },
+          ],
         },
       ],
     });
+    expect(assets.media_item_id).toBe("m1");
+    expect(assets.episodes[0].id).toBe("ep-uuid-1");
+    expect(assets.episodes[0].assets[0].episode_id).toBe("ep-uuid-1");
     expect(assets.episodes[0].assets[0].total_size_bytes).toBe(12345);
+    expect(assets.episodes[0].assets[0].variants).toEqual(["240p", "1080p"]);
+    expect(assets.episodes[0].assets[0].audio_tracks).toEqual(["ru_dub"]);
+    expect(assets.episodes[0].assets[0].subtitle_tracks).toEqual(["ru_full"]);
+    expect(assets.episodes[0].assets[0].created_at).toBe("2026-12-21T10:00:00Z");
   });
 });

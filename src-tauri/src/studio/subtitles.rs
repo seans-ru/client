@@ -122,6 +122,7 @@ pub fn extract_embedded_subtitle(
     codec_name: &str,
     out_dir: &Path,
 ) -> Result<String, String> {
+    super::probe::validate_input_file_path(src_path)?;
     fs::create_dir_all(out_dir).map_err(|e| format!("Не удалось создать каталог субтитров: {e}"))?;
     let (ext, copy_codec): (&str, bool) = match codec_name.to_ascii_lowercase().as_str() {
         "ass" => ("ass", true),
@@ -177,15 +178,20 @@ pub fn copy_and_normalize_external_subtitle(
     src_path: &Path,
     out_dir: &Path,
 ) -> Result<String, String> {
+    super::probe::validate_input_file_path(src_path)?;
     fs::create_dir_all(out_dir).map_err(|e| format!("Не удалось создать каталог субтитров: {e}"))?;
-    let ext = src_path
+    let raw_ext = src_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("srt")
         .to_ascii_lowercase();
+    let ext = match raw_ext.as_str() {
+        "ass" | "ssa" | "srt" | "vtt" => raw_ext.as_str(),
+        _ => "srt",
+    };
     let bytes =
         fs::read(src_path).map_err(|e| format!("Не удалось прочитать субтитры: {e}"))?;
-    let utf8 = decode_subtitle_bytes(&bytes, &ext)?;
+    let utf8 = decode_subtitle_bytes(&bytes, ext)?;
     let out_name = format!("subtitles.{ext}");
     fs::write(out_dir.join(&out_name), utf8.as_bytes())
         .map_err(|e| format!("Не удалось сохранить субтитры: {e}"))?;
@@ -326,7 +332,7 @@ fn sanitize_font_filename(raw: &str, idx: usize) -> String {
         })
         .collect::<String>();
     let trimmed = base.trim().trim_start_matches('.');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || super::probe::is_windows_reserved_name(trimmed) {
         return format!("font_{idx:03}.ttf");
     }
     trimmed.replace(' ', "_")
