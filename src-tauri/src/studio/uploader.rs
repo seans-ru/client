@@ -187,8 +187,16 @@ pub fn content_type_for_key(key: &str) -> &'static str {
         "video/mp2t"
     } else if lower.ends_with(".vtt") {
         "text/vtt; charset=utf-8"
-    } else if lower.ends_with(".ass") || lower.ends_with(".ssa") || lower.ends_with(".srt") {
+    } else if lower.ends_with(".ass")
+        || lower.ends_with(".ssa")
+        || lower.ends_with(".srt")
+        || lower.ends_with(".sub")
+    {
         "text/plain; charset=utf-8"
+    } else if lower.ends_with(".aac") {
+        "audio/aac"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
     } else if lower.ends_with(".webp") {
         "image/webp"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -201,6 +209,12 @@ pub fn content_type_for_key(key: &str) -> &'static str {
         "font/ttf"
     } else if lower.ends_with(".otf") {
         "font/otf"
+    } else if lower.ends_with(".ttc") {
+        "font/collection"
+    } else if lower.ends_with(".woff") {
+        "font/woff"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
     } else if lower.ends_with(".sha256") {
         "text/plain; charset=utf-8"
     } else {

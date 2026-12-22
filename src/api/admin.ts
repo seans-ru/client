@@ -41,6 +41,9 @@ export type AdminHlsAssetSummary = {
   variants: string[];
   audio_tracks: string[];
   subtitle_tracks: string[];
+  variant_details?: Array<Record<string, unknown>>;
+  audio_track_details?: Array<Record<string, unknown>>;
+  subtitle_track_details?: Array<Record<string, unknown>>;
   error: string | null;
   created_at: string;
 };
@@ -254,9 +257,18 @@ export function normalizeAdminMediaAssets(raw: unknown): AdminMediaAssetsRespons
             is_active: a.is_active === undefined ? true : asBool(a.is_active),
             total_size_bytes: asNum(a.total_size_bytes),
             duration_ms: toNumber(a.duration_ms),
-            variants: asNamedStrList(a.variants, "name"),
-            audio_tracks: asNamedStrList(a.audio_tracks, "slug"),
-            subtitle_tracks: asNamedStrList(a.subtitle_tracks, "slug"),
+            variants: asNamedStrList(a.variants ?? a.variant_details, "name"),
+            audio_tracks: asNamedStrList(a.audio_tracks ?? a.audio_track_details, "slug"),
+            subtitle_tracks: asNamedStrList(a.subtitle_tracks ?? a.subtitle_track_details, "slug"),
+            ...(Array.isArray(a.variant_details)
+              ? { variant_details: a.variant_details.map(asObj) }
+              : {}),
+            ...(Array.isArray(a.audio_track_details)
+              ? { audio_track_details: a.audio_track_details.map(asObj) }
+              : {}),
+            ...(Array.isArray(a.subtitle_track_details)
+              ? { subtitle_track_details: a.subtitle_track_details.map(asObj) }
+              : {}),
             error: asStrOrNull(a.error),
             created_at: asStr(a.created_at ?? a.published_at),
           };
