@@ -5,6 +5,7 @@ import { parseDeepLink } from "./deepLink";
 export const ROUTES = {
   home: "#/",
   login: "#/login",
+  catalog: "#/catalog",
   library: "#/library",
   tasks: "#/tasks",
   history: "#/history",
@@ -13,6 +14,10 @@ export const ROUTES = {
   admin: "#/admin",
   media: (id: string | number) => `#/media/${id}`,
   player: (fileId: string | number) => `#/player/${fileId}`,
+  playerEpisode: (episodeId: string | number) =>
+    `#/player/episode/${encodeURIComponent(String(episodeId))}`,
+  playerSource: (sourceId: string | number) =>
+    `#/player/source/${encodeURIComponent(String(sourceId))}`,
   room: (code: string) => `#/room/${code}`,
 } as const;
 
@@ -91,10 +96,33 @@ export function matchMediaRoute(hash: string): string | null {
   return m ? m[1] : null;
 }
 
-/** Extract the file id from a `#/player/{fileId}` hash route, if any. */
+export type PlayerRouteMatch = {
+  kind: "episode" | "source" | "legacy";
+  id: string;
+};
+
+function safeDecode(part: string): string {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
+/** Parse `#/player/episode/:id`, `#/player/source/:id`, or legacy `#/player/:id`. */
+export function parsePlayerRoute(hash: string): PlayerRouteMatch | null {
+  const ep = /^#\/player\/episode\/([^/]+)$/.exec(hash);
+  if (ep) return { kind: "episode", id: safeDecode(ep[1]) };
+  const src = /^#\/player\/source\/([^/]+)$/.exec(hash);
+  if (src) return { kind: "source", id: safeDecode(src[1]) };
+  const legacy = /^#\/player\/([^/]+)$/.exec(hash);
+  if (legacy) return { kind: "legacy", id: safeDecode(legacy[1]) };
+  return null;
+}
+
+/** Extract the id from a `#/player/...` hash route, if any. */
 export function matchPlayerRoute(hash: string): string | null {
-  const m = /^#\/player\/([^/]+)$/.exec(hash);
-  return m ? m[1] : null;
+  return parsePlayerRoute(hash)?.id ?? null;
 }
 
 /**

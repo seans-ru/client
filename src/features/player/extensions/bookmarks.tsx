@@ -23,7 +23,7 @@ import type {
   PlayerExtension,
   Unsubscribe,
 } from "./types";
-import { currentMediaKey } from "./fileKey";
+import { currentMediaKey, readThroughStorage } from "./fileKey";
 import { markerTrack } from "./markerTrack";
 import {
   addBookmark,
@@ -57,7 +57,7 @@ type BookmarksStore = {
   /** Bind the transport seek (called once from `setup`). */
   bindSeek(seek: (seconds: number) => void): void;
   /** Point the store at a file (loads/persists under `file.<mediaKey>`). */
-  openFile(mediaKey: string): void;
+  openFile(mediaKey: string, legacyKeys?: readonly string[]): void;
   addQuick(positionSec: number): void;
   jump(id: string): void;
   remove(id: string): void;
@@ -119,10 +119,19 @@ function createBookmarksStore(storage: ExtensionStorage): BookmarksStore {
     bindSeek(next) {
       seek = next;
     },
-    openFile(mediaKey) {
+    openFile(mediaKey, legacyKeys) {
       if (state.mediaKey === mediaKey) return;
       persist();
-      const list = parseBookmarks(storage.get(storageKey(mediaKey), []));
+      const candidates = (legacyKeys ?? [])
+        .filter((k) => Boolean(k))
+        .map((k) => storageKey(k));
+      const raw = readThroughStorage<unknown[]>(
+        storage,
+        storageKey(mediaKey),
+        candidates,
+        (v) => Array.isArray(v) && v.length > 0,
+      );
+      const list = parseBookmarks(raw ?? storage.get(storageKey(mediaKey), []));
       set({ mediaKey, list, message: null });
       publishMarkers();
     },
@@ -366,7 +375,11 @@ export const bookmarks: PlayerExtension = {
     store.openFile(currentMediaKey(ctx.getSnapshot().url));
 
     const stopOpen = ctx.onOpen((info) => {
-      store.openFile(currentMediaKey(info.url));
+      const legacyKeys = [
+        ...(info.legacyKeys ?? []),
+        currentMediaKey(info.url),
+      ];
+      store.openFile(info.contentKey || currentMediaKey(info.url), legacyKeys);
     });
     const stopClose = ctx.onClose(() => store.close());
     const stopQuick = ctx.ui.add("controls.primary", () => (

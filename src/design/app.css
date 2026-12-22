@@ -1245,3 +1245,147 @@ body.player-chrome .player-surface {
   color: var(--ink-muted);
   font-size: var(--text-sm);
 }
+
+/* ------------------------------------------------------- Common Catalog */
+
+.catalog-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.catalog-search {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+
+.catalog-grid-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--space-4);
+}
+
+.catalog-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.catalog-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.catalog-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: auto;
+}
+
+.library-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.library-catalog-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.library-catalog-section h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+/* -------------------------------------------------- Media Watch & Episodes */
+
+.media-watch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.media-watch-badges,
+.media-watch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.media-episodes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.media-episodes h3 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.media-episodes-season {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.media-episodes-season-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.media-episodes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.media-episode-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.media-episode-label {
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.media-episode-actions {
+  display: flex;
+  gap: var(--space-2);
+}

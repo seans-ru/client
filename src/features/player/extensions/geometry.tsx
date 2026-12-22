@@ -26,6 +26,7 @@
  */
 
 import { useSyncExternalStore, type ReactElement } from "react";
+import { readThroughStorage } from "./fileKey";
 import {
   mediaKeyFromSnapshot,
   mediaKeyFromUrl,
@@ -259,9 +260,18 @@ const GLOBAL_KEY = "global";
 export function loadGeometryState(
   storage: ExtensionStorage,
   mediaKey: string | null,
+  legacyKeys?: readonly string[],
 ): GeometryState {
+  const canonicalKey = mediaKey != null ? FILE_PREFIX + mediaKey : null;
   const fileState =
-    mediaKey != null ? storage.get<unknown>(FILE_PREFIX + mediaKey, null) : null;
+    canonicalKey != null
+      ? (readThroughStorage<unknown>(
+          storage,
+          canonicalKey,
+          (legacyKeys ?? []).filter(Boolean).map((k) => FILE_PREFIX + k),
+          () => true,
+        ) ?? storage.get<unknown>(canonicalKey, null))
+      : null;
   if (fileState != null) return parseGeometryState(fileState);
   return parseGeometryState(storage.get<unknown>(GLOBAL_KEY, null));
 }
@@ -289,7 +299,7 @@ export type GeometrySettings = {
   getState(): GeometryState;
   getVideoSize(): { w: number; h: number };
   /** Bind a media key and restore its per-file (or default) geometry. */
-  loadForFile(key: string | null): GeometryState;
+  loadForFile(key: string | null, legacyKeys?: readonly string[]): GeometryState;
   patch(next: Partial<GeometryState>): void;
   zoomBy(deltaPercent: number): void;
   rotateBy(degrees: number): void;
@@ -333,9 +343,9 @@ export function createGeometrySettings(
     },
     getState: () => state,
     getVideoSize: () => videoSize,
-    loadForFile(key) {
+    loadForFile(key, legacyKeys) {
       mediaKey = key;
-      const next = loadGeometryState(storage, key);
+      const next = loadGeometryState(storage, key, legacyKeys);
       commit(next);
       return next;
     },
@@ -617,6 +627,7 @@ export const geometry: PlayerExtension = {
   setup(ctx): Unsubscribe {
     const controller = createGeometryController(ctx.mpv, ctx.storage);
     let pendingUrl: string | null = null;
+    let pendingLegacyKeys: string[] = [];
 
     const resolveKey = (snapshot?: PlayerSnapshot): string | null => {
       if (pendingUrl == null) return null;
@@ -633,9 +644,10 @@ export const geometry: PlayerExtension = {
 
     const stopOpen = ctx.onOpen((info) => {
       pendingUrl = info.url;
-      const key = resolveKey();
+      pendingLegacyKeys = info.legacyKeys ?? [];
+      const key = info.contentKey || resolveKey();
       if (key != null) {
-        controller.settings.loadForFile(key);
+        controller.settings.loadForFile(key, pendingLegacyKeys);
         controller.apply();
       }
     });
@@ -643,7 +655,7 @@ export const geometry: PlayerExtension = {
       controller.settings.refreshVideoSize(snapshot);
       const key = resolveKey(snapshot);
       if (key != null) {
-        controller.settings.loadForFile(key);
+        controller.settings.loadForFile(key, pendingLegacyKeys);
         controller.apply();
       }
     });

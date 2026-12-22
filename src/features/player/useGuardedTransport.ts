@@ -26,8 +26,14 @@ export type RoomTransport = {
 };
 
 export type UseGuardedTransportOptions = {
-  /** History row id (task file). */
-  taskFileId: string;
+  /** Legacy history row id (`task_file_id`). */
+  taskFileId?: string | number | null;
+  /** Stable `media_episodes.id` for HLS watch history. */
+  episodeId?: string | null;
+  /** Stable HLS asset/source id. */
+  sourceId?: string | null;
+  /** Media item id for HLS watch history. */
+  mediaId?: string | number | null;
   /** History tracking (M10 room mode skips it). */
   historyEnabled: boolean;
   /** Room (M10): local play/pause/seek — host broadcasts these over WS. */
@@ -43,7 +49,10 @@ export type UseGuardedTransportOptions = {
 export function useGuardedTransport(
   player: UsePlayerState,
   {
-    taskFileId,
+    taskFileId = null,
+    episodeId = null,
+    sourceId = null,
+    mediaId = null,
     historyEnabled,
     onTransport,
     transportRef,
@@ -53,6 +62,9 @@ export function useGuardedTransport(
 ): UsePlayerState {
   const historyProgress = useHistoryProgress({
     taskFileId,
+    episodeId,
+    sourceId,
+    mediaId,
     enabled: historyEnabled,
   });
 

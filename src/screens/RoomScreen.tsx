@@ -113,13 +113,24 @@ export function RoomScreen({ code }: { code: string }) {
     setReconnectToken((v) => v + 1);
   }, []);
 
-  const fileId = useMemo(() => {
+  const roomTarget = useMemo(() => {
+    const epFromApi = detail?.room.episode_id;
+    if (epFromApi != null && String(epFromApi) !== "") {
+      return { routeKind: "episode" as const, id: String(epFromApi) };
+    }
     const fromApi = detail?.room.task_file_id;
-    if (fromApi != null && String(fromApi) !== "") return String(fromApi);
-    // Host fallback: file id stashed at room creation (see LibraryList).
+    if (fromApi != null && String(fromApi) !== "") {
+      return { routeKind: "legacy" as const, id: String(fromApi) };
+    }
+    // Host fallback: target id stashed at room creation (see LibraryList / MediaDetailPanel).
     try {
       const stash = sessionStorage.getItem(`seans.room.file.${code}`);
-      if (stash) return stash;
+      if (stash) {
+        return {
+          routeKind: stash.includes("-") ? ("episode" as const) : ("legacy" as const),
+          id: stash,
+        };
+      }
     } catch {
       // ignore
     }
@@ -170,13 +181,13 @@ export function RoomScreen({ code }: { code: string }) {
     );
   }
 
-  if (fileId == null || fileId === "") {
+  if (roomTarget == null || roomTarget.id === "") {
     return (
       <div className="room-screen">
         <div className="room-player-slot">
           <ErrorSlot
             title="Не удалось открыть файл комнаты"
-            description="Сервер не вернул файл для воспроизведения. Ведущий видит плеер; для гостя файл появится, когда API начнёт отдавать task_file_id в комнате."
+            description="Сервер не вернул файл или серию для воспроизведения. Ведущий видит плеер; для гостя источник появится, когда API начнёт отдавать episode_id или task_file_id в комнате."
             onRetry={handleRetry}
           />
           <BackHomeButton />
@@ -192,7 +203,11 @@ export function RoomScreen({ code }: { code: string }) {
     <div className="room-screen">
       <div className="room-player-slot">
         <PlayerScreen
-          fileId={fileId}
+          fileId={roomTarget.id}
+          routeKind={roomTarget.routeKind}
+          initialMediaId={detail.room.media_id ?? null}
+          initialSeason={detail.room.season ?? null}
+          initialEpisode={detail.room.episode ?? null}
           roomMode
           onTransport={handleTransport}
           transportRef={transportRef}
