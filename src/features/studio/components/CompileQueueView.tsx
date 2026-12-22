@@ -126,8 +126,10 @@ export function CompileQueueView({ store }: { store: StudioStore }) {
           <div className="studio-active-panel">
             <div className="studio-active-head">
               <strong>
-                S{String(active.season).padStart(2, "0")}E
-                {String(active.episode).padStart(2, "0")} · {active.file_name}
+                {active.season === 0 && active.episode === 0
+                  ? "Фильм"
+                  : `S${String(active.season).padStart(2, "0")}E${String(active.episode).padStart(2, "0")}`}{" "}
+                · {active.file_name}
               </strong>
               <Badge tone="accent">{formatStage(active.stage, active.rung)}</Badge>
             </div>

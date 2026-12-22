@@ -43,7 +43,11 @@ pub struct ProbeVideoStream {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeAudioStream {
+    /// Container-absolute stream index from ffprobe (e.g. `0:v`, `1:a`, `2:a`).
     pub index: usize,
+    /// 0-based audio-only ordinal required by FFmpeg `-map 0:a:{type_index}`.
+    #[serde(default)]
+    pub type_index: usize,
     pub codec_name: String,
     pub channels: u32,
     pub channel_layout: Option<String>,
@@ -56,7 +60,11 @@ pub struct ProbeAudioStream {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeSubtitleStream {
+    /// Container-absolute stream index from ffprobe (e.g. `3:s`).
     pub index: usize,
+    /// 0-based subtitle-only ordinal required by FFmpeg `-map 0:s:{type_index}`.
+    #[serde(default)]
+    pub type_index: usize,
     pub codec_name: String,
     pub language: String,
     pub title: String,
@@ -248,17 +256,63 @@ fn probe_vfr_packets(ffprobe_path: &Path, input_path: &Path) -> Result<String, S
 }
 
 /// Run post-probe on an encoded `init.mp4` to derive exact RFC 6381 `CODECS` & `RESOLUTION`.
+/// Probes `concat:init.mp4|seg_00000.m4s` when `seg_00000.m4s` exists because ffprobe on a
+/// bare fragmented MP4 `init.mp4` often returns bogus `r_frame_rate=24000/1` and omits `profile`/`level`.
 pub fn probe_init_segment(ffprobe_path: &Path, init_mp4: &Path) -> Result<InitSegmentInfo, String> {
+    let seg0 = init_mp4.parent().map(|p| p.join("seg_00000.m4s"));
+    if let Some(seg0_path) = seg0.filter(|p| p.is_file()) {
+        let concat_arg = format!(
+            "concat:{}|{}",
+            init_mp4.to_string_lossy().replace('\\', "/"),
+            seg0_path.to_string_lossy().replace('\\', "/")
+        );
+        if let Ok(info) = run_init_ffprobe(ffprobe_path, &concat_arg, true) {
+            if info.width > 0 && info.height > 0 && info.fps > 0.0 && info.fps < 240.0 {
+                return Ok(info);
+            }
+        }
+    }
+    let mut info = run_init_ffprobe(ffprobe_path, &init_mp4.to_string_lossy(), false)?;
+    if !info.fps.is_finite() || info.fps <= 0.0 || info.fps >= 240.0 {
+        info.fps = 24.0;
+    }
+    Ok(info)
+}
+
+/// Post-probe a compiled HLS rung directory with a known source CFR fallback fps.
+pub fn probe_init_segment_in_dir(
+    ffprobe_path: &Path,
+    rung_dir: &Path,
+    fallback_fps: f64,
+) -> Result<InitSegmentInfo, String> {
+    let mut info = probe_init_segment(ffprobe_path, &rung_dir.join("init.mp4"))?;
+    if !info.fps.is_finite() || info.fps <= 0.0 || info.fps >= 240.0 {
+        info.fps = if fallback_fps.is_finite() && fallback_fps > 0.0 && fallback_fps < 240.0 {
+            fallback_fps
+        } else {
+            24.0
+        };
+    }
+    Ok(info)
+}
+
+fn run_init_ffprobe(
+    ffprobe_path: &Path,
+    target: &str,
+    needs_concat_proto: bool,
+) -> Result<InitSegmentInfo, String> {
     let mut cmd = Command::new(ffprobe_path);
+    cmd.args(["-v", "error"]);
+    if needs_concat_proto {
+        cmd.args(["-protocol_whitelist", "file,pipe,crypto,data,concat"]);
+    }
     cmd.args([
-        "-v",
-        "error",
         "-print_format",
         "json",
         "-show_entries",
         "stream=codec_type,codec_name,profile,level,codec_tag_string,width,height,r_frame_rate,avg_frame_rate,pix_fmt,channels,sample_rate,color_space,color_transfer,color_primaries",
     ])
-    .arg(init_mp4)
+    .arg(target)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
@@ -298,11 +352,11 @@ pub fn parse_init_probe_json(json_str: &str) -> Result<InitSegmentInfo, String> 
     let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let pix_fmt = v.get("pix_fmt").and_then(|x| x.as_str()).unwrap_or("yuv420p").to_string();
-    let r_fps = v.get("r_frame_rate").and_then(|x| x.as_str()).unwrap_or("24/1");
-    let avg_fps = v.get("avg_frame_rate").and_then(|x| x.as_str()).unwrap_or(r_fps);
-    let fps = parse_frame_rate(avg_fps)
-        .or_else(|| parse_frame_rate(r_fps))
-        .unwrap_or(24.0);
+    let r_fps = v.get("r_frame_rate").and_then(|x| x.as_str()).unwrap_or("");
+    let avg_fps = v.get("avg_frame_rate").and_then(|x| x.as_str()).unwrap_or("");
+    let parsed_avg = parse_frame_rate(avg_fps).filter(|&f| f > 0.0 && f < 240.0);
+    let parsed_r = parse_frame_rate(r_fps).filter(|&f| f > 0.0 && f < 240.0);
+    let fps = parsed_avg.or(parsed_r).unwrap_or(24.0);
 
     let rfc6381_codec = build_rfc6381_video_codec(&codec_name, profile, level);
 
@@ -534,6 +588,9 @@ pub struct LadderRung {
 }
 
 /// Standard H.264 & HEVC bitrate ladder capped cleanly without upscaling (`CapLadder`).
+/// Supports both 16:9 and widescreen Cinemascope (2.35:1 / 2.39:1) sources like 1920×800:
+/// rung height ceiling is derived from 16:9-equivalent vertical resolution so a 1920×800
+/// 1080p Cinemascope source retains its native `1080p` rung (`1920x800`, no upscaling).
 pub fn cap_ladder(
     src_w: u32,
     src_h: u32,
@@ -544,9 +601,21 @@ pub fn cap_ladder(
     anime_boost: bool,
     mode: &str,
 ) -> Vec<LadderRung> {
+    let dar = compute_dar(src_w, src_h, sar_num, sar_den);
+    let display_w = if src_w > 0 {
+        let sn = if sar_num == 0 { 1 } else { sar_num };
+        let sd = if sar_den == 0 { 1 } else { sar_den };
+        ((src_w as f64 * sn as f64) / sd as f64).round() as u32
+    } else {
+        0
+    };
     let effective_h = if src_w > 0 && src_h > 0 {
-        let dar = compute_dar(src_w, src_h, sar_num, sar_den);
-        ((src_w as f64 / dar).round() as u32).max(src_h)
+        let widescreen_equiv_h = if dar >= 1.5 {
+            ((display_w as f64) * 9.0 / 16.0).round() as u32
+        } else {
+            src_h
+        };
+        src_h.max(widescreen_equiv_h)
     } else {
         src_h
     };
@@ -585,13 +654,13 @@ pub fn cap_ladder(
     match mode {
         "single_1080p" => {
             let target_h = ceiling.min(1080);
-            steps.retain(|s| s.1 <= target_h);
+            steps.retain(|s| s.1 <= target_h + 16);
             if let Some(top) = steps.last().copied() {
                 steps = vec![top];
             }
         }
         "fast_preview" => {
-            steps.retain(|s| matches!(s.1, 480 | 720 | 1080) && s.1 <= ceiling);
+            steps.retain(|s| matches!(s.1, 480 | 720 | 1080) && (ceiling == 0 || s.1 <= ceiling + 16));
             if steps.is_empty() {
                 steps = vec![("480p", 480, 1200, 1500, 2400)];
             }
@@ -603,7 +672,11 @@ pub fn cap_ladder(
 
     // Always keep at least one rung (never upscale above source height if source < 240p).
     if steps.is_empty() {
-        let fallback_h = ceiling.clamp(144, 240) & !1;
+        let fallback_h = if src_h > 0 && src_h < 240 {
+            src_h.clamp(144, 240) & !1
+        } else {
+            ceiling.clamp(144, 240) & !1
+        };
         steps.push((
             if fallback_h <= 240 { "240p" } else { "480p" },
             fallback_h,
@@ -616,7 +689,21 @@ pub fn cap_ladder(
     steps
         .into_iter()
         .map(|(name, h, avg, maxr, buf)| {
-            let (w, h_even) = compute_rung_dimensions(src_w, src_h, sar_num, sar_den, h);
+            let (mut w, mut h_even) = compute_rung_dimensions(src_w, src_h, sar_num, sar_den, h);
+            // Never upscale beyond source display width or native height (critical for 2.35:1 / 2.39:1 films).
+            if display_w > 0 && w > display_w {
+                w = display_w & !1;
+                h_even = ((((w as f64) / dar) / 2.0).round().max(1.0) as u32) * 2;
+            }
+            if src_h > 0 && h_even > src_h {
+                h_even = src_h & !1;
+                if display_w > 0 {
+                    w = ((((h_even as f64) * dar) / 2.0).round().max(1.0) as u32) * 2;
+                    if w > display_w {
+                        w = display_w & !1;
+                    }
+                }
+            }
             LadderRung {
                 name: name.to_string(),
                 width: w,
@@ -655,6 +742,8 @@ pub fn parse_ffprobe_json(json_str: &str, path: &str, size_bytes: u64) -> Result
     let mut subtitle_streams = Vec::new();
     let mut attachments = Vec::new();
     let mut max_stream_duration = 0.0f64;
+    let mut audio_ordinal = 0usize;
+    let mut subtitle_ordinal = 0usize;
 
     if let Some(streams) = root.get("streams").and_then(|v| v.as_array()) {
         for s in streams {
@@ -760,6 +849,8 @@ pub fn parse_ffprobe_json(json_str: &str, path: &str, size_bytes: u64) -> Result
                     });
                 }
                 "audio" => {
+                    let type_index = audio_ordinal;
+                    audio_ordinal += 1;
                     let tags = s.get("tags");
                     let language = tag_get(tags, "language").unwrap_or_else(|| "und".to_string());
                     let title = tag_get(tags, "title").unwrap_or_default();
@@ -771,6 +862,7 @@ pub fn parse_ffprobe_json(json_str: &str, path: &str, size_bytes: u64) -> Result
                         == 1;
                     audio_streams.push(ProbeAudioStream {
                         index,
+                        type_index,
                         codec_name: s
                             .get("codec_name")
                             .and_then(|v| v.as_str())
@@ -792,6 +884,8 @@ pub fn parse_ffprobe_json(json_str: &str, path: &str, size_bytes: u64) -> Result
                     });
                 }
                 "subtitle" => {
+                    let type_index = subtitle_ordinal;
+                    subtitle_ordinal += 1;
                     let tags = s.get("tags");
                     let codec_name = s
                         .get("codec_name")
@@ -817,6 +911,7 @@ pub fn parse_ffprobe_json(json_str: &str, path: &str, size_bytes: u64) -> Result
                     );
                     subtitle_streams.push(ProbeSubtitleStream {
                         index,
+                        type_index,
                         codec_name,
                         language,
                         title,
@@ -1078,5 +1173,43 @@ mod tests {
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].height, 1080);
         assert_eq!(single[0].width, 1920);
+
+        // 2.35:1 Cinemascope 1080p (1920x800) MUST retain native 1080p rung (1920x800) without upscaling.
+        let scope = cap_ladder(1920, 800, 1, 1, None, false, false, "sdr");
+        let scope_names: Vec<&str> = scope.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(scope_names, vec!["240p", "480p", "720p", "1080p"]);
+        let top = scope.last().unwrap();
+        assert_eq!((top.width, top.height), (1920, 800));
+        // And no lower rung exceeds source dimensions.
+        assert!(scope.iter().all(|r| r.width <= 1920 && r.height <= 800));
+    }
+
+    #[test]
+    fn distinguishes_absolute_stream_index_from_relative_type_index() {
+        let json = r#"{
+          "format": {"format_name": "matroska,webm", "duration": "5400.0"},
+          "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 800, "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001", "sample_aspect_ratio": "1:1", "pix_fmt": "yuv420p"},
+            {"index": 1, "codec_type": "audio", "codec_name": "ac3", "tags": {"language": "rus"}},
+            {"index": 2, "codec_type": "audio", "codec_name": "ac3", "tags": {"language": "eng"}},
+            {"index": 3, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "rus"}},
+            {"index": 4, "codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "eng"}}
+          ]
+        }"#;
+        let parsed = parse_ffprobe_json(json, "zoolander.mkv", 1024).unwrap();
+        assert_eq!(parsed.audio_streams.len(), 2);
+        assert_eq!((parsed.audio_streams[0].index, parsed.audio_streams[0].type_index), (1, 0));
+        assert_eq!((parsed.audio_streams[1].index, parsed.audio_streams[1].type_index), (2, 1));
+        assert_eq!(parsed.subtitle_streams.len(), 2);
+        assert_eq!((parsed.subtitle_streams[0].index, parsed.subtitle_streams[0].type_index), (3, 0));
+        assert_eq!((parsed.subtitle_streams[1].index, parsed.subtitle_streams[1].type_index), (4, 1));
+    }
+
+    #[test]
+    fn init_probe_rejects_bogus_24000_fps() {
+        let bogus = r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":800,"r_frame_rate":"24000/1","avg_frame_rate":"0/0"}]}"#;
+        let info = parse_init_probe_json(bogus).unwrap();
+        assert!(info.fps < 240.0);
+        assert!((info.fps - 24.0).abs() < 1e-6);
     }
 }

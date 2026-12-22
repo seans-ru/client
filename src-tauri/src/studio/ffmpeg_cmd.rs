@@ -507,6 +507,8 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
     };
 
     args.extend([
+        "-pix_fmt".into(),
+        pix_fmt.into(),
         "-force_key_frames".into(),
         format!("expr:gte(t,n_forced*{seg})"),
         "-tag:v".into(),
@@ -544,15 +546,6 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
             .to_string_lossy()
             .into_owned(),
     ]);
-
-    // Attach explicit pixel format if not already added
-    if !args.iter().any(|a| a == "-pix_fmt") {
-        let insert_at = args.len() - 16;
-        args.splice(
-            insert_at..insert_at,
-            ["-pix_fmt".to_string(), pix_fmt.to_string()],
-        );
-    }
 
     Ok(args)
 }
@@ -596,8 +589,9 @@ pub struct AudioEncodeParams {
 }
 
 /// Build exact argv for an audio-only fMP4 HLS v7 track aligned to `target_duration_sec`.
+/// Note: `params.audio_stream_index` MUST be the 0-based audio-only ordinal (`0:a:N`).
 pub fn build_audio_hls_args(params: &AudioEncodeParams) -> Vec<String> {
-    let dur = if params.target_duration_sec > 0.1 {
+    let dur = if params.target_duration_sec.is_finite() && params.target_duration_sec > 0.1 {
         params.target_duration_sec
     } else {
         1.0

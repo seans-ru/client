@@ -115,6 +115,7 @@ fn normalize_lang_code(raw: &str) -> String {
 }
 
 /// Extract embedded subtitle stream from source container into `{out_dir}/subtitles.{ext}`.
+/// Note: `sub_stream_index` MUST be the 0-based subtitle-only ordinal (`0:s:N`).
 pub fn extract_embedded_subtitle(
     ffmpeg_path: &Path,
     src_path: &Path,
@@ -161,12 +162,16 @@ pub fn extract_embedded_subtitle(
         .output()
         .map_err(|e| format!("Ошибка извлечения субтитров: {e}"))?;
     if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        let stderr_tail: Vec<&str> = stderr_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(3)
+            .collect();
+        let detail = stderr_tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
         return Err(format!(
-            "Не удалось извлечь субтитры s:{sub_stream_index}: {}",
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .last()
-                .unwrap_or("ошибка ffmpeg")
+            "Не удалось извлечь субтитры 0:s:{sub_stream_index}: {detail}"
         ));
     }
     Ok(format!("subtitles.{ext}"))
@@ -317,25 +322,42 @@ pub fn extract_mkv_fonts(
     Ok(extracted)
 }
 
-fn sanitize_font_filename(raw: &str, idx: usize) -> String {
-    let base = raw
+pub fn sanitize_font_filename(raw: &str, idx: usize) -> String {
+    let orig_ext = Path::new(raw)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let clean_ext = if matches!(orig_ext.as_str(), "ttf" | "otf" | "ttc" | "woff" | "woff2") {
+        orig_ext.as_str()
+    } else {
+        "ttf"
+    };
+    let raw_stem = raw
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(raw)
+        .unwrap_or(raw);
+    let stem_part = Path::new(raw_stem)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_stem);
+    let base = stem_part
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
                 c
+            } else if c.is_whitespace() || c == '.' {
+                '_'
             } else {
                 '_'
             }
         })
         .collect::<String>();
-    let trimmed = base.trim().trim_start_matches('.');
+    let trimmed = base.trim_matches('_').trim_matches('-');
     if trimmed.is_empty() || super::probe::is_windows_reserved_name(trimmed) {
-        return format!("font_{idx:03}.ttf");
+        return format!("font_{idx:03}.{clean_ext}");
     }
-    trimmed.replace(' ', "_")
+    format!("{trimmed}.{clean_ext}")
 }
 
 /// Generate full single-file WebVTT from an ASS/SRT/VTT subtitle using FFmpeg.

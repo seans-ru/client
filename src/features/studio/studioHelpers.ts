@@ -208,7 +208,7 @@ export function buildEditableEpisodes(
         flags: meta.flags,
         source_kind: "embedded",
         source_path: draft.primary_video_path,
-        stream_index: a.index,
+        stream_index: a.type_index ?? audioTracks.length,
         codec_name: a.codec_name,
         channels: a.channels,
         bitrate_kbps: defaultAudioBitrate,
@@ -239,7 +239,7 @@ export function buildEditableEpisodes(
         flags: meta.flags,
         source_kind: "external",
         source_path: ext.path,
-        stream_index: firstStream?.index ?? 0,
+        stream_index: firstStream?.type_index ?? 0,
         codec_name: firstStream?.codec_name ?? ext.extension,
         channels: firstStream?.channels ?? 2,
         bitrate_kbps: defaultAudioBitrate,
@@ -301,7 +301,7 @@ export function buildEditableEpisodes(
         flags: s.is_forced ? ["forced"] : [],
         source_kind: "embedded",
         source_path: draft.primary_video_path,
-        stream_index: s.index,
+        stream_index: s.type_index ?? subtitleTracks.length,
         codec_name: s.codec_name,
         is_default: s.is_default,
         is_forced: s.is_forced,
@@ -581,6 +581,7 @@ export function buildStudioJobSpec(params: {
         generate_hls_vtt: s.generate_hls_vtt,
       })),
       extract_mkv_fonts: ep.extract_mkv_fonts,
+      external_fonts: [],
     }));
 
   return {

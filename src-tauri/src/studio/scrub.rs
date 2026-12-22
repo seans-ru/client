@@ -133,6 +133,11 @@ pub fn build_scrub_sprite_args(
         vec!["-c:v".into(), "mjpeg".into(), "-q:v".into(), "4".into()]
     };
 
+    let tile_pix_fmt = if format.eq_ignore_ascii_case("webp") {
+        ""
+    } else {
+        "format=yuvj420p,"
+    };
     let mut args = vec![
         "-y".into(),
         "-hide_banner".into(),
@@ -143,7 +148,7 @@ pub fn build_scrub_sprite_args(
         input_path.to_string_lossy().into_owned(),
         "-vf".into(),
         format!(
-            "fps=1/{fps_int:.3}:round=down,scale={TILE_WIDTH}:{TILE_HEIGHT}:force_original_aspect_ratio=decrease,pad={TILE_WIDTH}:{TILE_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,tile={COLS}x{ROWS}"
+            "fps=1/{fps_int:.3}:round=down,scale={TILE_WIDTH}:{TILE_HEIGHT}:force_original_aspect_ratio=decrease,pad={TILE_WIDTH}:{TILE_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,{tile_pix_fmt}tile={COLS}x{ROWS}"
         ),
         "-an".into(),
         "-sn".into(),
@@ -252,7 +257,11 @@ fn extract_poster_frame(
     out_poster: &Path,
     duration_sec: f64,
 ) -> Result<(), String> {
-    let seek = (duration_sec * 0.25).clamp(1.0, 60.0);
+    let seek = if duration_sec > 1.5 {
+        (duration_sec * 0.25).min((duration_sec - 0.5).max(0.0)).clamp(0.5, 60.0)
+    } else {
+        0.0
+    };
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args([
         "-y",
@@ -267,7 +276,7 @@ fn extract_poster_frame(
         "-frames:v",
         "1",
         "-vf",
-        "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black",
+        "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,format=yuvj420p",
         "-an",
         "-sn",
         "-dn",

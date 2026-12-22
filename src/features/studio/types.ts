@@ -106,6 +106,7 @@ export type ProbeVideoStream = {
 
 export type ProbeAudioStream = {
   index: number;
+  type_index?: number;
   codec_name: string;
   channels: number;
   channel_layout: string | null;
@@ -118,6 +119,7 @@ export type ProbeAudioStream = {
 
 export type ProbeSubtitleStream = {
   index: number;
+  type_index?: number;
   codec_name: string;
   language: string;
   title: string;
@@ -358,6 +360,7 @@ export type PipelineEpisodeSpec = {
     generate_hls_vtt: boolean;
   }>;
   extract_mkv_fonts: boolean;
+  external_fonts?: string[];
 };
 
 export type StudioJobSpec = {

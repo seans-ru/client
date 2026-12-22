@@ -22,7 +22,7 @@ use super::manifest::{
     MasterPlaylistSubtitle, MasterPlaylistVariant,
 };
 use super::probe::{
-    cap_ladder, probe_init_segment, probe_source, HdrKind, ProbeResult,
+    cap_ladder, probe_init_segment_in_dir, probe_source, HdrKind, ProbeResult,
 };
 use super::scrub::generate_scrub_sprites;
 use super::subtitles::{
@@ -112,7 +112,10 @@ pub struct PipelineEpisodeSpec {
     pub cfr_rational: String,
     pub audio_tracks: Vec<PipelineAudioTrack>,
     pub subtitle_tracks: Vec<PipelineSubtitleTrack>,
+    #[serde(default)]
     pub extract_mkv_fonts: bool,
+    #[serde(default)]
+    pub external_fonts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +372,10 @@ struct EpisodeUploadInitItem {
     release_name: String,
 }
 
+pub fn emit_log_event(app: Option<&AppHandle>, job_id: &str, ep_idx: Option<usize>, level: &str, message: &str) {
+    emit_log(app, job_id, ep_idx, level, message);
+}
+
 fn emit_log(app: Option<&AppHandle>, job_id: &str, ep_idx: Option<usize>, level: &str, message: &str) {
     if let Some(app) = app {
         let _ = app.emit(
@@ -381,6 +388,10 @@ fn emit_log(app: Option<&AppHandle>, job_id: &str, ep_idx: Option<usize>, level:
             },
         );
     }
+}
+
+pub fn emit_job_progress_event(app: Option<&AppHandle>, cp: &JobCheckpoint) {
+    emit_progress_snapshot(app, cp, None, None);
 }
 
 fn emit_episode_finished(app: Option<&AppHandle>, job_id: &str, ep_idx: usize, cp: &EpisodeCheckpoint) {
@@ -461,7 +472,9 @@ fn run_ffmpeg_with_progress(
 
     let mut parser = ProgressPipeParser::new();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut last_log = Instant::now() - Duration::from_secs(2);
+    let mut last_log = Instant::now() - Duration::from_secs(10);
+    let mut last_logged_bucket: i32 = -1;
+    let is_video_stage = rung_label.is_some();
 
     if let Some(out) = stdout {
         let mut reader = BufReader::new(out);
@@ -484,7 +497,11 @@ fn run_ffmpeg_with_progress(
             }
 
             if let Some(sample) = parser.feed_line(&line) {
-                let dur = expected_duration_sec.max(0.5);
+                let dur = if expected_duration_sec.is_finite() && expected_duration_sec > 0.1 {
+                    expected_duration_sec
+                } else {
+                    1.0
+                };
                 let pct = if sample.done {
                     100.0
                 } else {
@@ -507,16 +524,28 @@ fn run_ffmpeg_with_progress(
                     );
                     last_emit = Instant::now();
                 }
-                if last_log.elapsed() >= Duration::from_secs(3) {
+                let bucket = (pct / 15.0).floor() as i32;
+                if !sample.done
+                    && ((last_log.elapsed() >= Duration::from_secs(10) && bucket != last_logged_bucket)
+                        || (last_log.elapsed() >= Duration::from_secs(15)))
+                {
                     let rung_str = rung_label.unwrap_or(stage_label);
-                    (callbacks.on_log)(
-                        "info",
-                        &format!(
-                            "{rung_str}: {pct:.1}% · {:.1} fps · {:.2}x",
-                            sample.fps, sample.speed
-                        ),
-                    );
+                    if is_video_stage || sample.fps > 0.1 {
+                        (callbacks.on_log)(
+                            "info",
+                            &format!(
+                                "{rung_str}: {pct:.1}% · {:.1} fps · {:.2}x",
+                                sample.fps, sample.speed
+                            ),
+                        );
+                    } else {
+                        (callbacks.on_log)(
+                            "info",
+                            &format!("{rung_str}: {pct:.1}% · {:.2}x", sample.speed),
+                        );
+                    }
                     last_log = Instant::now();
+                    last_logged_bucket = bucket;
                 }
                 let _ = eta_sec;
             }
@@ -538,13 +567,21 @@ fn run_ffmpeg_with_progress(
         let tail = stderr_tail
             .and_then(|b| b.lock().ok().map(|g| g.clone()))
             .unwrap_or_default();
-        let short = tail
+        let lines: Vec<&str> = tail
             .lines()
+            .filter(|l| !l.trim().is_empty())
             .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("ffmpeg завершился с ошибкой")
-            .trim();
-        return Err(format!("{stage_label} ({status}): {}", short.chars().take(260).collect::<String>()));
+            .take(3)
+            .collect();
+        let short = if lines.is_empty() {
+            "ffmpeg завершился с ошибкой".to_string()
+        } else {
+            lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
+        };
+        return Err(format!(
+            "{stage_label} ({status}): {}",
+            short.chars().take(300).collect::<String>()
+        ));
     }
 
     (callbacks.on_progress)(stage_label, rung_label, 100.0, 0.0, 0.0, 0.0);
@@ -613,6 +650,7 @@ pub fn compile_single_episode(
         let stage_label = format!("video_{}", rung.name);
 
         if !(cp.completed_video_rungs.contains(&rung.name) && is_completed_hls_stage(&rung_dir)) {
+            let _ = fs::remove_dir_all(&rung_dir);
             fs::create_dir_all(&rung_dir)
                 .map_err(|e| format!("Не удалось создать каталог v/{}: {e}", rung.name))?;
             let args = build_video_hls_args(&VideoEncodeParams {
@@ -657,8 +695,9 @@ pub fn compile_single_episode(
             (callbacks.on_log)("info", &format!("Пропуск готовой ступени v/{} (резюме)", rung.name));
         }
 
-        // Post-probe init.mp4 for exact RFC 6381 CODECS & RESOLUTION
-        let init_info = probe_init_segment(ffprobe_path, &rung_dir.join("init.mp4"))?;
+        // Post-probe init.mp4 + seg_00000.m4s for exact RFC 6381 CODECS & RESOLUTION
+        let fallback_fps = super::probe::parse_frame_rate(&cfr_rational).unwrap_or(v0.fps);
+        let init_info = probe_init_segment_in_dir(ffprobe_path, &rung_dir, fallback_fps)?;
         let stats = dir_segment_stats(&rung_dir)?;
         let (bandwidth, average_bandwidth) = compute_variant_bandwidths(
             stats.total_bytes,
@@ -723,17 +762,53 @@ pub fn compile_single_episode(
             spec.audio_bitrate_kbps.clamp(64, 320)
         };
 
+        let is_embedded = trk.source_path.trim().is_empty() || trk.source_kind == "embedded";
+        let audio_src = if is_embedded {
+            ep.source_path.clone()
+        } else {
+            trk.source_path.clone()
+        };
+        let effective_audio_index = if is_embedded {
+            let total_audio = probe.audio_streams.len();
+            if total_audio == 0 {
+                return Err(format!(
+                    "В файле {} не найдено ни одной аудиодорожки для a/{slug}",
+                    ep.file_name
+                ));
+            }
+            if trk.stream_index >= total_audio {
+                // Backward-compatible auto-correction for checkpoints saved before #93 where
+                // absolute ffprobe stream.index (1..=N) was passed to FFmpeg `-map 0:a:N`.
+                if trk.stream_index == total_audio && trk.stream_index > 0 {
+                    let corrected = trk.stream_index - 1;
+                    (callbacks.on_log)(
+                        "warn",
+                        &format!(
+                            "Скорректирован индекс встроенной озвучки a/{slug}: 0:a:{} → 0:a:{corrected}",
+                            trk.stream_index
+                        ),
+                    );
+                    corrected
+                } else {
+                    return Err(format!(
+                        "Индекс аудиодорожки a/{slug} (0:a:{}) выходит за пределы файла (аудиопотоков: {total_audio})",
+                        trk.stream_index
+                    ));
+                }
+            } else {
+                trk.stream_index
+            }
+        } else {
+            trk.stream_index
+        };
+
         if !(cp.completed_audio_slugs.contains(&slug) && is_completed_hls_stage(&audio_dir)) {
+            let _ = fs::remove_dir_all(&audio_dir);
             fs::create_dir_all(&audio_dir)
                 .map_err(|e| format!("Не удалось создать каталог a/{slug}: {e}"))?;
-            let audio_src = if trk.source_path.trim().is_empty() {
-                ep.source_path.clone()
-            } else {
-                trk.source_path.clone()
-            };
             let args = build_audio_hls_args(&AudioEncodeParams {
                 input_path: audio_src,
-                audio_stream_index: trk.stream_index,
+                audio_stream_index: effective_audio_index,
                 out_dir: audio_dir.to_string_lossy().into_owned(),
                 target_duration_sec: duration_sec,
                 bitrate_kbps: kbps,
@@ -823,19 +898,51 @@ pub fn compile_single_episode(
             fs::create_dir_all(&sub_dir)
                 .map_err(|e| format!("Не удалось создать каталог subs/{slug}: {e}"))?;
 
-            let src_sub = if sub.source_path.trim().is_empty() {
+            let is_embedded_sub = sub.source_path.trim().is_empty() || sub.source_kind == "embedded";
+            let src_sub = if is_embedded_sub {
                 ep.source_path.clone()
             } else {
                 sub.source_path.clone()
             };
+            let effective_sub_index = if is_embedded_sub {
+                let total_subs = probe.subtitle_streams.len();
+                if total_subs == 0 {
+                    return Err(format!(
+                        "В файле {} не найдено субтитров для subs/{slug}",
+                        ep.file_name
+                    ));
+                }
+                if sub.stream_index >= total_subs {
+                    if sub.stream_index == total_subs && sub.stream_index > 0 {
+                        let corrected = sub.stream_index - 1;
+                        (callbacks.on_log)(
+                            "warn",
+                            &format!(
+                                "Скорректирован индекс встроенных субтитров subs/{slug}: 0:s:{} → 0:s:{corrected}",
+                                sub.stream_index
+                            ),
+                        );
+                        corrected
+                    } else {
+                        return Err(format!(
+                            "Индекс субтитров subs/{slug} (0:s:{}) выходит за пределы файла (потоков субтитров: {total_subs})",
+                            sub.stream_index
+                        ));
+                    }
+                } else {
+                    sub.stream_index
+                }
+            } else {
+                sub.stream_index
+            };
 
-            let orig_file_name = if sub.source_kind == "external" {
+            let orig_file_name = if !is_embedded_sub {
                 copy_and_normalize_external_subtitle(Path::new(&src_sub), &sub_dir)?
             } else {
                 extract_embedded_subtitle(
                     ffmpeg_path,
                     Path::new(&src_sub),
-                    sub.stream_index,
+                    effective_sub_index,
                     &sub.codec_name,
                     &sub_dir,
                 )?
@@ -860,9 +967,9 @@ pub fn compile_single_episode(
                 };
                 (Some(vk), hls_k)
             } else {
-                let vk = if spec.upload_to_s3 || sub.generate_hls_vtt {
-                    let vtt_path = sub_dir.join("subtitles.vtt");
-                    if convert_to_webvtt(ffmpeg_path, &sub_dir.join(&orig_file_name), &vtt_path).is_ok() {
+                let vtt_path = sub_dir.join("subtitles.vtt");
+                match convert_to_webvtt(ffmpeg_path, &sub_dir.join(&orig_file_name), &vtt_path) {
+                    Ok(()) => {
                         let hls_k = if sub.generate_hls_vtt {
                             let content = fs::read_to_string(&vtt_path).unwrap_or_default();
                             write_segmented_hls_vtt(&content, duration_sec, seg_sec as f64, &sub_dir)?;
@@ -871,13 +978,15 @@ pub fn compile_single_episode(
                             None
                         };
                         (Some(format!("subs/{slug}/subtitles.vtt")), hls_k)
-                    } else {
+                    }
+                    Err(err) => {
+                        (callbacks.on_log)(
+                            "warn",
+                            &format!("Не удалось сконвертировать WebVTT для subs/{slug}: {err}"),
+                        );
                         (None, None)
                     }
-                } else {
-                    (None, None)
-                };
-                vk
+                }
             };
 
             let mut sub_size_bytes = 0u64;
@@ -980,7 +1089,7 @@ pub fn compile_single_episode(
         }
     }
 
-    // MKV font attachments
+    // MKV font attachments + external font files
     let mut manifest_fonts = Vec::new();
     if ep.extract_mkv_fonts && !probe.attachments.is_empty() {
         let font_specs: Vec<(usize, String)> = probe
@@ -1006,6 +1115,39 @@ pub fn compile_single_episode(
                     name,
                     size_bytes: size,
                 });
+            }
+        }
+    }
+    if !ep.external_fonts.is_empty() {
+        let fonts_dir = subs_root.join("fonts");
+        if fs::create_dir_all(&fonts_dir).is_ok() {
+            for (idx, ext_font) in ep.external_fonts.iter().enumerate() {
+                let src_p = Path::new(ext_font);
+                if !src_p.is_file() {
+                    continue;
+                }
+                let raw_name = src_p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("font.ttf");
+                let ext = src_p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("ttf")
+                    .to_ascii_lowercase();
+                let safe_name = super::subtitles::sanitize_font_filename(raw_name, idx);
+                let _ = ext;
+                let dst = fonts_dir.join(&safe_name);
+                if fs::copy(src_p, &dst).is_ok() {
+                    let size = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+                    if size > 0 && !manifest_fonts.iter().any(|f| f.name == safe_name) {
+                        manifest_fonts.push(ManifestSubtitleFont {
+                            key: format!("subs/fonts/{safe_name}"),
+                            name: safe_name,
+                            size_bytes: size,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1223,6 +1365,19 @@ fn now_iso() -> String {
     super::manifest::format_iso8601_utc_now()
 }
 
+pub fn format_episode_label(season: i32, episode: i32, episode_end: Option<i32>) -> String {
+    if season <= 0 && episode <= 0 {
+        return "Фильм".to_string();
+    }
+    let s = format!("S{:02}", season.max(0));
+    let e = format!("E{:02}", episode.max(0));
+    if let Some(end) = episode_end.filter(|&end| end > episode) {
+        format!("{s}{e}–E{:02}", end)
+    } else {
+        format!("{s}{e}")
+    }
+}
+
 fn compute_overall_pct(episodes: &[EpisodeCheckpoint], active_pct: f64) -> (f64, usize, usize, usize) {
     let total = episodes.len().max(1);
     let mut done = 0usize;
@@ -1311,7 +1466,16 @@ pub fn run_pipeline_job(
         let mut existing = load_checkpoint(&spec.job_id)?;
         // Inject fresh auth token on resume (tokens are never persisted on disk).
         existing.spec.auth_token = spec.auth_token.clone();
+        existing.spec.base_url = spec.base_url.clone();
         existing.status = JobRunStatus::Running;
+        // Reset failed episodes back to Pending while preserving already-compiled stages on disk
+        // so «Возобновить с чекпоинта» actually retries from the failed stage instead of exiting immediately.
+        for ep in &mut existing.episodes {
+            if ep.status == EpisodePipelineStatus::Failed {
+                ep.status = EpisodePipelineStatus::Pending;
+                ep.error = None;
+            }
+        }
         existing.updated_at = now_iso();
         existing
     } else {
@@ -1531,11 +1695,11 @@ pub fn run_pipeline_job(
                 }
 
                 let res: Result<(), String> = (|| {
-                    let sid = session_id.ok_or_else(|| "Нет session_id загрузки".to_string())?;
-                    let aid = asset_id.ok_or_else(|| "Нет asset_id загрузки".to_string())?;
+                    let mut sid = session_id.ok_or_else(|| "Нет session_id загрузки".to_string())?;
+                    let mut aid = asset_id.ok_or_else(|| "Нет asset_id загрузки".to_string())?;
 
                     let ordered = collect_ordered_episode_files(&compiled.work_dir)?;
-                    let presign_items: Vec<PresignRequestItem> = ordered
+                    let mut presign_items: Vec<PresignRequestItem> = ordered
                         .iter()
                         .map(|f| PresignRequestItem {
                             asset_id: aid.clone(),
@@ -1545,13 +1709,86 @@ pub fn run_pipeline_job(
                         })
                         .collect();
 
-                    let slots = presign_files_batched(
+                    let slots = match presign_files_batched(
                         &agent_up,
                         &spec_up.base_url,
                         &spec_up.auth_token,
                         &sid,
                         &presign_items,
-                    )?;
+                    ) {
+                        Ok(s) => s,
+                        Err(err)
+                            if err.contains("410")
+                                || err.contains("expired")
+                                || err.contains("not open")
+                                || err.contains("404") =>
+                        {
+                            // Previous upload session expired or was closed — create a fresh one.
+                            emit_log(
+                                app_up.as_ref(),
+                                &spec_up.job_id,
+                                Some(ep_idx),
+                                "warn",
+                                "Сессия загрузки истекла — создаём новую сессию на бэкенде…",
+                            );
+                            let ep_meta = &spec_up.episodes[ep_idx];
+                            let body = serde_json::json!({
+                                "media_item_id": spec_up.media_item_id.trim(),
+                                "release_name": spec_up.release_name,
+                                "release_group": spec_up.release_group,
+                                "container_format": "fmp4",
+                                "publish": spec_up.publish,
+                                "replace_asset_id": spec_up.replace_asset_id,
+                                "episodes": [{
+                                    "season": ep_meta.season,
+                                    "episode": ep_meta.episode,
+                                    "episode_end": ep_meta.episode_end.unwrap_or(0),
+                                    "title": ep_meta.title,
+                                    "release_name": if ep_meta.release_name.is_empty() { ep_meta.file_name.clone() } else { ep_meta.release_name.clone() },
+                                }],
+                            });
+                            let fresh = init_upload_session(&agent_up, &spec_up.base_url, &spec_up.auth_token, &body)?;
+                            let slot = fresh
+                                .episodes
+                                .first()
+                                .ok_or_else(|| "Бэкенд не вернул слот новой сессии загрузки".to_string())?;
+                            sid = fresh.session_id;
+                            aid = slot.asset_id.clone();
+                            if let Ok(mut g) = cp_up.lock() {
+                                g.session_id = Some(sid.clone());
+                                if let Some(ep) = g.episodes.get_mut(ep_idx) {
+                                    ep.backend_episode_id = Some(slot.episode_id.clone());
+                                    ep.asset_id = Some(aid.clone());
+                                    ep.s3_prefix = Some(slot.s3_prefix.clone());
+                                    ep.uploaded_files.clear();
+                                }
+                                g.updated_at = now_iso();
+                                let _ = save_checkpoint(&g);
+                            }
+                            for it in &mut presign_items {
+                                it.asset_id = aid.clone();
+                            }
+                            presign_files_batched(
+                                &agent_up,
+                                &spec_up.base_url,
+                                &spec_up.auth_token,
+                                &sid,
+                                &presign_items,
+                            )?
+                        }
+                        Err(err) => return Err(err),
+                    };
+
+                    let effective_already_uploaded: HashSet<String> = {
+                        if let Ok(g) = cp_up.lock() {
+                            g.episodes
+                                .get(ep_idx)
+                                .map(|e| e.uploaded_files.iter().cloned().collect())
+                                .unwrap_or_default()
+                        } else {
+                            already_uploaded.clone()
+                        }
+                    };
 
                     let mut pairs = Vec::with_capacity(ordered.len());
                     for local in ordered {
@@ -1567,7 +1804,7 @@ pub fn run_pipeline_job(
                     let summary = upload_presigned_batch(
                         &agent_up,
                         &pairs,
-                        &already_uploaded,
+                        &effective_already_uploaded,
                         spec_up.upload_concurrency as usize,
                         &ctrl_up.cancel,
                         |uploaded_key| {
@@ -1829,12 +2066,18 @@ pub fn run_pipeline_job(
             }
         }
 
+        let ep_label = format_episode_label(ep_spec.season, ep_spec.episode, ep_spec.episode_end);
+        let stage_prefix = if spec.upload_to_s3 {
+            format!("Стадия 1/2 ({}/{})", ep_idx + 1, spec.episodes.len())
+        } else {
+            format!("Компиляция ({}/{})", ep_idx + 1, spec.episodes.len())
+        };
         emit_log(
             app.as_ref(),
             &spec.job_id,
             Some(ep_idx),
             "info",
-            &format!("Стадия 1/2: компиляция {} (S{:02}E{:02})", ep_spec.file_name, ep_spec.season, ep_spec.episode),
+            &format!("{stage_prefix}: {} ({ep_label})", ep_spec.file_name),
         );
 
         let app_for_progress = app.clone();
@@ -2010,17 +2253,13 @@ pub fn run_pipeline_job(
                 break;
             }
             Err(err) => {
-                safe_remove_work_dir(&ep_dir);
+                // Preserve completed rungs/audio/subtitle stages on disk so «Возобновить с чекпоинта»
+                // resumes from the exact failed stage instead of re-encoding already completed rungs.
                 let snap = {
                     let mut cp = checkpoint_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let ep = &mut cp.episodes[ep_idx];
                     ep.status = EpisodePipelineStatus::Failed;
                     ep.error = Some(err.clone());
-                    ep.completed_video_rungs.clear();
-                    ep.completed_audio_slugs.clear();
-                    ep.completed_sub_slugs.clear();
-                    ep.scrub_done = false;
-                    ep.encoded_done = false;
                     cp.updated_at = now_iso();
                     let _ = save_checkpoint(&cp);
                     cp.episodes[ep_idx].clone()

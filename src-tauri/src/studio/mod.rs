@@ -317,8 +317,11 @@ pub fn studio_start_job(app: AppHandle, mut spec: StudioJobSpec) -> Result<Strin
     }
 
     let app_bg = app.clone();
+    let jid_bg = job_id.clone();
     std::thread::spawn(move || {
-        let _ = run_pipeline_job(Some(app_bg), spec, ctrl, false);
+        if let Err(err) = run_pipeline_job(Some(app_bg.clone()), spec, ctrl, false) {
+            emit_fatal_job_error(&app_bg, &jid_bg, &err);
+        }
     });
 
     Ok(job_id)
@@ -384,11 +387,23 @@ pub fn studio_control_job(
                 map.insert(job_id.clone(), ctrl.clone());
             }
             std::thread::spawn(move || {
-                let _ = run_pipeline_job(Some(app), cp.spec, ctrl, true);
+                if let Err(err) = run_pipeline_job(Some(app.clone()), cp.spec, ctrl, true) {
+                    emit_fatal_job_error(&app, &job_id, &err);
+                }
             });
             Ok(())
         }
         other => Err(format!("Неизвестное действие: {other}")),
+    }
+}
+
+fn emit_fatal_job_error(app: &AppHandle, job_id: &str, err: &str) {
+    pipeline::emit_log_event(Some(app), job_id, None, "error", &format!("Ошибка конвейера: {err}"));
+    if let Ok(mut cp) = load_checkpoint(job_id) {
+        cp.status = pipeline::JobRunStatus::Failed;
+        cp.updated_at = manifest::format_iso8601_utc_now();
+        let _ = pipeline::save_checkpoint(&cp);
+        pipeline::emit_job_progress_event(Some(app), &cp);
     }
 }
 
@@ -495,7 +510,7 @@ mod tests {
             video_encoder: "libx264".into(),
             video_profile: ffmpeg_cmd::VideoProfile::Sdr,
             keep_10bit_hevc: false,
-            cpu_preset: "ultrafast".into(),
+            cpu_preset: "veryfast".into(),
             segment_duration_sec: 2,
             audio_bitrate_kbps: 128,
             encode_concurrency: 1,
@@ -548,6 +563,7 @@ mod tests {
                 generate_hls_vtt: true,
             }],
             extract_mkv_fonts: false,
+            external_fonts: Vec::new(),
         };
 
         let mut ep_cp = pipeline::EpisodeCheckpoint {
@@ -661,6 +677,236 @@ mod tests {
         let ordered = uploader::collect_ordered_episode_files(&work_dir).unwrap();
         assert_eq!(ordered.last().unwrap().relative_key, "manifest.json");
         assert_eq!(ordered[ordered.len() - 2].relative_key, "checksums.sha256");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Regression test for #93: 7 audio tracks (container absolute indices 1..=7 -> FFmpeg `0:a:0..=6`)
+    /// + 2 embedded subtitles (absolute indices 8..=9 -> FFmpeg `0:s:0..=1`) + MKV font attachment.
+    #[test]
+    fn real_ffmpeg_compiles_7_audio_tracks_and_embedded_subtitles_with_correct_ordinals() {
+        let paths = ffmpeg_fetch::locate_ffmpeg(None)
+            .expect("Expected ffmpeg/ffprobe to be installed locally for integration test");
+        let ffmpeg = Path::new(&paths.ffmpeg_path);
+        let ffprobe = Path::new(&paths.ffprobe_path);
+
+        let tmp = std::env::temp_dir().join(format!("seans-studio-7aud-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let srt_path = tmp.join("rus.srt");
+        fs::write(&srt_path, "1\n00:00:00,000 --> 00:00:01,000\nПривет из субтитров\n\n").unwrap();
+        let srt2_path = tmp.join("eng.srt");
+        fs::write(&srt2_path, "1\n00:00:00,000 --> 00:00:01,000\nHello from subs\n\n").unwrap();
+        let font_path = tmp.join("Кириллица Шрифт.ttf");
+        fs::write(&font_path, b"FAKEFONTDATA").unwrap();
+
+        let mkv_path = tmp.join("Zoolander.2001.1080p.BluRay.5xRus.Ukr.Eng.HDCLUB.mkv");
+        let status = Command::new(ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=640x272:r=24000/1001:d=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=450:sample_rate=48000:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=460:sample_rate=48000:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=470:sample_rate=48000:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=480:sample_rate=48000:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=490:sample_rate=48000:duration=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=48000:duration=1.2",
+                "-i",
+            ])
+            .arg(&srt_path)
+            .arg("-i")
+            .arg(&srt2_path)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-map", "4:a",
+                "-map", "5:a", "-map", "6:a", "-map", "7:a", "-map", "8:s", "-map", "9:s",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                "-c:a", "aac", "-c:s", "srt",
+            ])
+            .arg("-attach")
+            .arg(&font_path)
+            .args([
+                "-metadata:s:t", "mimetype=font/ttf",
+                "-metadata:s:t", "filename=Кириллица Шрифт.ttf",
+            ])
+            .arg(&mkv_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create 7-audio synthetic MKV");
+
+        // Verify ffprobe distinguishes absolute index (1..=7) from type_index (0..=6)
+        let probed = probe::probe_source(ffprobe, &mkv_path).unwrap();
+        assert_eq!(probed.audio_streams.len(), 7);
+        assert_eq!(probed.audio_streams[0].index, 1);
+        assert_eq!(probed.audio_streams[0].type_index, 0);
+        assert_eq!(probed.audio_streams[6].index, 7);
+        assert_eq!(probed.audio_streams[6].type_index, 6);
+        assert_eq!(probed.subtitle_streams.len(), 2);
+        assert_eq!(probed.subtitle_streams[0].index, 8);
+        assert_eq!(probed.subtitle_streams[0].type_index, 0);
+        assert_eq!(probed.subtitle_streams[1].index, 9);
+        assert_eq!(probed.subtitle_streams[1].type_index, 1);
+
+        // Even if a stale checkpoint passed legacy absolute index=7 for the 7th audio track,
+        // pipeline auto-corrects it cleanly and compiles all 7 tracks + 2 embedded subs + font + scrub!
+        let audio_tracks: Vec<pipeline::PipelineAudioTrack> = (0..7)
+            .map(|i| pipeline::PipelineAudioTrack {
+                enabled: true,
+                slug: format!("trk_{i}"),
+                language: if i < 5 { "ru".into() } else if i == 5 { "uk".into() } else { "en".into() },
+                label: format!("Track {i}"),
+                flags: if i < 5 { vec!["voice".into()] } else { vec![] },
+                source_kind: "embedded".into(),
+                source_path: mkv_path.to_string_lossy().into_owned(),
+                stream_index: if i == 6 { 7 } else { i }, // deliberately test stale absolute index=7 on last track!
+                bitrate_kbps: 128,
+                offset_ms: 0,
+                is_default: i == 0,
+            })
+            .collect();
+
+        let subtitle_tracks = vec![
+            pipeline::PipelineSubtitleTrack {
+                enabled: true,
+                slug: "ru_full".into(),
+                language: "ru".into(),
+                label: "Русские".into(),
+                flags: vec![],
+                source_kind: "embedded".into(),
+                source_path: mkv_path.to_string_lossy().into_owned(),
+                stream_index: 0,
+                codec_name: "subrip".into(),
+                is_default: true,
+                is_forced: false,
+                generate_hls_vtt: false,
+            },
+            pipeline::PipelineSubtitleTrack {
+                enabled: true,
+                slug: "en_full".into(),
+                language: "en".into(),
+                label: "English".into(),
+                flags: vec![],
+                source_kind: "embedded".into(),
+                source_path: mkv_path.to_string_lossy().into_owned(),
+                stream_index: 1,
+                codec_name: "subrip".into(),
+                is_default: false,
+                is_forced: false,
+                generate_hls_vtt: false,
+            },
+        ];
+
+        let spec = pipeline::StudioJobSpec {
+            job_id: "test_7aud".into(),
+            media_item_id: "11111111-1111-1111-1111-111111111111".into(),
+            media_title: "Zoolander".into(),
+            base_url: "http://127.0.0.1:8000".into(),
+            auth_token: String::new(),
+            release_name: "Zoolander 1080p".into(),
+            release_group: "HDCLUB".into(),
+            publish: true,
+            verify_before_commit: false,
+            skip_existing_in_s3: false,
+            replace_asset_id: None,
+            custom_ffmpeg_path: None,
+            cache_dir: Some(tmp.to_string_lossy().into_owned()),
+            keep_local_cache: true,
+            upload_to_s3: false,
+            video_encoder: "libx264".into(),
+            video_profile: ffmpeg_cmd::VideoProfile::Sdr,
+            keep_10bit_hevc: false,
+            cpu_preset: "veryfast".into(),
+            segment_duration_sec: 4,
+            audio_bitrate_kbps: 128,
+            encode_concurrency: 1,
+            upload_concurrency: 2,
+            max_cached_episodes: 1,
+            generate_scrub_atlas: true,
+            scrub_interval_sec: Some(1.0),
+            scrub_format: "jpg".into(),
+            episodes: vec![],
+        };
+
+        let ep_spec = pipeline::PipelineEpisodeSpec {
+            id: "ep_zoolander".into(),
+            source_path: mkv_path.to_string_lossy().into_owned(),
+            file_name: "Zoolander.2001.1080p.BluRay.5xRus.Ukr.Eng.HDCLUB.mkv".into(),
+            size_bytes: fs::metadata(&mkv_path).unwrap().len(),
+            season: 0,
+            episode: 0,
+            episode_end: None,
+            title: "Zoolander".into(),
+            release_name: "Zoolander".into(),
+            release_group: "HDCLUB".into(),
+            quality: "1080p".into(),
+            cfr_rational: "24000/1001".into(),
+            audio_tracks,
+            subtitle_tracks,
+            extract_mkv_fonts: true,
+            external_fonts: vec![],
+        };
+
+        let work_dir = tmp.join("work");
+        let mut ep_cp = pipeline::EpisodeCheckpoint {
+            ep_idx: 0,
+            episode_id_local: "ep_zoolander".into(),
+            season: 0,
+            episode: 0,
+            file_name: ep_spec.file_name.clone(),
+            status: pipeline::EpisodePipelineStatus::Encoding,
+            backend_episode_id: None,
+            asset_id: None,
+            s3_prefix: None,
+            work_dir: Some(work_dir.to_string_lossy().into_owned()),
+            completed_video_rungs: Vec::new(),
+            completed_audio_slugs: Vec::new(),
+            completed_sub_slugs: Vec::new(),
+            scrub_done: false,
+            encoded_done: false,
+            uploaded_files: Vec::new(),
+            total_files: 0,
+            total_bytes: 0,
+            master_key: None,
+            error: None,
+        };
+
+        let ctrl = JobControl::new();
+        let on_log = |_: &str, _: &str| {};
+        let on_progress = |_: &str, _: Option<&str>, _: f64, _: f64, _: f64, _: f64| {};
+        let on_stage_saved = |_: &pipeline::EpisodeCheckpoint| {};
+
+        let compiled = pipeline::compile_single_episode(
+            ffmpeg,
+            ffprobe,
+            &spec,
+            &ep_spec,
+            &mut ep_cp,
+            &work_dir,
+            &ctrl,
+            &pipeline::CompileCallbacks {
+                on_log: &on_log,
+                on_progress: &on_progress,
+                on_stage_saved: &on_stage_saved,
+            },
+        )
+        .expect("7-audio + 2-embedded-sub + font + scrub compilation must succeed");
+
+        assert_eq!(compiled.manifest.audio_tracks.len(), 7);
+        for i in 0..7 {
+            assert!(work_dir.join(format!("a/trk_{i}/init.mp4")).is_file());
+            assert!(work_dir.join(format!("a/trk_{i}/index.m3u8")).is_file());
+        }
+        assert_eq!(compiled.manifest.subtitle_tracks.len(), 2);
+        assert!(work_dir.join("subs/ru_full/subtitles.srt").is_file());
+        assert!(work_dir.join("subs/ru_full/subtitles.vtt").is_file());
+        assert!(work_dir.join("subs/en_full/subtitles.srt").is_file());
+        assert!(work_dir.join("subs/en_full/subtitles.vtt").is_file());
+        assert!(compiled.manifest.subtitle_fonts.len() == 1);
+        assert!(work_dir.join(&compiled.manifest.subtitle_fonts[0].key).is_file());
+        assert!(work_dir.join("preview/thumbnails.vtt").is_file());
+        assert!(work_dir.join("preview/poster.jpg").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }
