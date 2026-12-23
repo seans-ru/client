@@ -11,6 +11,7 @@
 
 import type {
   PlaybackAudioTrack,
+  PlaybackHlsVariant,
   PlaybackSubtitleTrack,
 } from "../../api/playback";
 import type { PlayerTrack } from "./playerTypes";
@@ -217,19 +218,115 @@ export function saveAudioPreference(key: string, trackId: string | number): void
   }
 }
 
+/** Default HLS quality preference: start at best available rung instead of FFmpeg's 240p-first `"no"`. */
+export const DEFAULT_HLS_QUALITY = "max";
+
+/** Sort HLS video variants from highest quality (height, then bandwidth) to lowest. */
+export function sortHlsVariantsDesc(
+  variants?: readonly PlaybackHlsVariant[] | null,
+): PlaybackHlsVariant[] {
+  if (!variants || variants.length === 0) return [];
+  return [...variants].sort(
+    (a, b) =>
+      (b.height ?? 0) - (a.height ?? 0) ||
+      (b.bandwidth ?? 0) - (a.bandwidth ?? 0) ||
+      String(b.id ?? "").localeCompare(String(a.id ?? "")),
+  );
+}
+
+/** Find an HLS variant by its id, label (case-insensitive), or numeric bandwidth. */
+export function findHlsVariantByKey(
+  key: string | null | undefined,
+  variants?: readonly PlaybackHlsVariant[] | null,
+): PlaybackHlsVariant | null {
+  const trimmed = String(key ?? "").trim();
+  if (!trimmed || !variants || variants.length === 0) return null;
+  const lower = trimmed.toLowerCase();
+  const byName = variants.find(
+    (v) =>
+      String(v.id ?? "").trim().toLowerCase() === lower ||
+      String(v.label ?? "").trim().toLowerCase() === lower,
+  );
+  if (byName) return byName;
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    const bps = Number.parseInt(trimmed, 10);
+    const byBps = variants.find((v) => v.bandwidth === bps);
+    if (byBps) return byBps;
+  }
+  return null;
+}
+
+/** Parse target vertical resolution from a quality name like `"1080p"` / `"720p"`. */
+function parseHeightFromQualityName(name: string): number | null {
+  const m = /^(\d{3,4})p$/i.exec(name.trim());
+  if (!m) return null;
+  const h = Number.parseInt(m[1], 10);
+  return Number.isFinite(h) && h > 0 ? h : null;
+}
+
+/**
+ * Resolve a stored HLS quality preference (`"max"`, `"min"`, `"no"`, `"1080p"`, `"720p"`, or bps)
+ * into the exact `hls-bitrate` value expected by `libmpv` for the current asset's `variants`.
+ */
+export function resolveHlsBitrateForVariants(
+  preference: string | null | undefined,
+  variants?: readonly PlaybackHlsVariant[] | null,
+): string {
+  const trimmed = String(preference ?? "").trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "max" || lower === "no") {
+    return DEFAULT_HLS_QUALITY;
+  }
+  if (lower === "min") return "min";
+
+  const sorted = sortHlsVariantsDesc(variants);
+  const matched = findHlsVariantByKey(trimmed, sorted);
+  if (matched) {
+    return matched.bandwidth > 0 ? String(matched.bandwidth) : DEFAULT_HLS_QUALITY;
+  }
+
+  // Legacy numeric bps stored from a different release: fall back safely instead of picking wrong rung.
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    return sorted.length > 0 ? DEFAULT_HLS_QUALITY : trimmed;
+  }
+
+  // Named rung (e.g. "1080p" or "720p") not present verbatim in this asset's variants:
+  // pick the highest rung whose height <= target, or the highest available rung overall.
+  const targetHeight = parseHeightFromQualityName(trimmed);
+  if (targetHeight != null && sorted.length > 0) {
+    const atOrBelow = sorted.find((v) => v.height > 0 && v.height <= targetHeight + 16);
+    const chosen = atOrBelow ?? sorted[0];
+    if (chosen && chosen.bandwidth > 0) {
+      return String(chosen.bandwidth);
+    }
+  }
+
+  return DEFAULT_HLS_QUALITY;
+}
+
+/**
+ * Load persisted HLS quality preference (`"max"` by default).
+ * Migrates legacy `"no"` (which caused FFmpeg HLS to always start at 240p) to `"max"`.
+ */
 export function loadHlsQuality(): string {
   const raw = loadAudioPreference(HLS_QUALITY_STORAGE_KEY);
-  if (!raw) return "no";
+  if (!raw) return DEFAULT_HLS_QUALITY;
   const trimmed = raw.trim();
-  if (trimmed === "no" || trimmed === "max" || trimmed === "min") return trimmed;
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "no" || lower === "max") return DEFAULT_HLS_QUALITY;
+  if (lower === "min") return "min";
   if (/^[1-9]\d*$/.test(trimmed)) return trimmed;
-  return "no";
+  if (/^\d{3,4}p$/i.test(trimmed)) return lower;
+  return trimmed;
 }
 
 export function saveHlsQuality(bitrate: string): void {
   const trimmed = String(bitrate ?? "").trim();
   if (!trimmed) return;
-  saveAudioPreference(HLS_QUALITY_STORAGE_KEY, trimmed);
+  const lower = trimmed.toLowerCase();
+  // Never persist `"no"` as the default quality — it forces FFmpeg HLS to start at 240p.
+  const normalized = lower === "no" ? DEFAULT_HLS_QUALITY : trimmed;
+  saveAudioPreference(HLS_QUALITY_STORAGE_KEY, normalized);
 }
 
 /** Normalize ISO-639-1 / ISO-639-2 language tags to a canonical 2-letter code. */

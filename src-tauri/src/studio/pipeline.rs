@@ -23,7 +23,8 @@ use super::manifest::{
     MasterPlaylistVariant, DEFAULT_PACKED_CHUNK_BYTES,
 };
 use super::probe::{
-    cap_ladder, probe_init_segment_in_dir, probe_source, HdrKind, ProbeResult,
+    adapt_rung_bitrates_to_source, cap_ladder, estimate_source_video_kbps,
+    probe_init_segment_in_dir, probe_source, HdrKind, ProbeResult,
 };
 use super::scrub::generate_scrub_sprites;
 use super::subtitles::{
@@ -632,7 +633,7 @@ pub fn compile_single_episode(
     };
 
     // 1. Video ladder (fMP4 HLS v7, video-only)
-    let rungs = cap_ladder(
+    let mut rungs = cap_ladder(
         v0.width,
         v0.height,
         v0.sar_num,
@@ -646,6 +647,8 @@ pub fn compile_single_episode(
             _ => "sdr",
         },
     );
+    let src_video_kbps = estimate_source_video_kbps(&probe);
+    adapt_rung_bitrates_to_source(&mut rungs, src_video_kbps, is_hevc);
 
     let mut manifest_variants = Vec::with_capacity(rungs.len());
     let mut master_variants = Vec::with_capacity(rungs.len());

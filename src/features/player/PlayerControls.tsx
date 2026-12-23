@@ -35,6 +35,11 @@ import {
   formatSeekableUntil,
   seekableRailRatio,
 } from "./progressiveHelpers";
+import {
+  DEFAULT_HLS_QUALITY,
+  findHlsVariantByKey,
+  sortHlsVariantsDesc,
+} from "./audioTrackHelpers";
 import { PlayerSlot } from "./extensions/slots";
 
 export type PlayerControlsProps = {
@@ -355,11 +360,21 @@ function SettingsMenu({
   const productSubs = subtitleTracks && subtitleTracks.length > 0;
   const showQuality =
     Boolean(onSetHlsBitrate) && Array.isArray(hlsVariants) && hlsVariants.length > 1;
-  const activeBitrate = String(hlsBitrate || snapshot.hls_bitrate || "no");
+  const selectedQuality = String(hlsBitrate || DEFAULT_HLS_QUALITY).trim();
+  const isAutoMaxQuality =
+    !selectedQuality ||
+    selectedQuality.toLowerCase() === "max" ||
+    selectedQuality.toLowerCase() === "no";
+  const sortedVariants = sortHlsVariantsDesc(hlsVariants);
+  const activeBitrate = String(snapshot.hls_bitrate || selectedQuality || DEFAULT_HLS_QUALITY).trim();
   const liveResolution =
     snapshot.video_w > 0 && snapshot.video_h > 0
       ? `${snapshot.video_w}×${snapshot.video_h}`
       : null;
+  const matchedSelectedVariant = isAutoMaxQuality
+    ? null
+    : findHlsVariantByKey(selectedQuality, sortedVariants) ??
+      findHlsVariantByKey(activeBitrate, sortedVariants);
 
   const panel = (
     <div
@@ -370,35 +385,50 @@ function SettingsMenu({
     >
           {showQuality ? (
             <section>
-              <h4 className="player-menu-title">Качество</h4>
+              <h4 className="player-menu-title">
+                Качество{liveResolution ? ` · ${liveResolution}` : ""}
+              </h4>
               <div className="player-menu-list">
                 <button
                   type="button"
                   role="menuitemradio"
-                  aria-checked={activeBitrate === "no"}
-                  className={`player-menu-item${activeBitrate === "no" ? " player-menu-item-active" : ""}`}
-                  onClick={() => onSetHlsBitrate?.("no")}
+                  aria-checked={isAutoMaxQuality}
+                  className={`player-menu-item${isAutoMaxQuality ? " player-menu-item-active" : ""}`}
+                  onClick={() => onSetHlsBitrate?.(DEFAULT_HLS_QUALITY)}
                 >
-                  <span className="player-menu-item-label">Авто (ABR)</span>
-                  {activeBitrate === "no" && liveResolution ? (
+                  <span className="player-menu-item-label">Авто (макс.)</span>
+                  {isAutoMaxQuality && liveResolution ? (
                     <span className="player-menu-item-meta">{liveResolution}</span>
                   ) : null}
                 </button>
-                {hlsVariants!.map((variant) => {
-                  const val = String(variant.bandwidth);
-                  const selected = activeBitrate === val;
+                {sortedVariants.map((variant) => {
+                  const key = variant.id || variant.label || String(variant.bandwidth);
+                  const selected =
+                    !isAutoMaxQuality &&
+                    (matchedSelectedVariant != null
+                      ? matchedSelectedVariant === variant ||
+                        (matchedSelectedVariant.id === variant.id &&
+                          matchedSelectedVariant.bandwidth === variant.bandwidth)
+                      : String(variant.bandwidth) === activeBitrate ||
+                        String(variant.bandwidth) === selectedQuality);
+                  const dimLabel =
+                    variant.width > 0 && variant.height > 0
+                      ? `${variant.width}×${variant.height}`
+                      : "";
                   return (
                     <button
-                      key={variant.id || val}
+                      key={key}
                       type="button"
                       role="menuitemradio"
                       aria-checked={selected}
                       className={`player-menu-item${selected ? " player-menu-item-active" : ""}`}
-                      onClick={() => onSetHlsBitrate?.(val)}
+                      onClick={() => onSetHlsBitrate?.(key)}
                     >
                       <span className="player-menu-item-label">{variant.label}</span>
                       {selected && liveResolution ? (
                         <span className="player-menu-item-meta">{liveResolution}</span>
+                      ) : dimLabel ? (
+                        <span className="player-menu-item-meta">{dimLabel}</span>
                       ) : null}
                     </button>
                   );

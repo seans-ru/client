@@ -216,7 +216,16 @@ void main() {
 }
 `;
 
-const FRAGMENT_SHADER = `
+const FRAGMENT_SHADER_HIGHP = `
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+void main() {
+  gl_FragColor = texture2D(u_tex, v_uv);
+}
+`;
+
+const FRAGMENT_SHADER_MEDIUMP = `
 precision mediump float;
 varying vec2 v_uv;
 uniform sampler2D u_tex;
@@ -271,8 +280,15 @@ export class CanvasVideoRenderer {
       return shader;
     };
 
+    const hasHighp =
+      gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision
+        ? gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)!.precision > 0
+        : false;
     const vs = compile(gl.VERTEX_SHADER, VERTEX_SHADER);
-    const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+    const fs = compile(
+      gl.FRAGMENT_SHADER,
+      hasHighp ? FRAGMENT_SHADER_HIGHP : FRAGMENT_SHADER_MEDIUMP,
+    );
     const program = vs && fs ? gl.createProgram() : null;
     if (!program || !vs || !fs) return;
     gl.attachShader(program, vs);

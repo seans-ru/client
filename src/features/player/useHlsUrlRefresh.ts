@@ -265,7 +265,7 @@ export function useHlsUrlRefresh({
           pause: snap.pause,
           externalAudioUrls: fresh.externalAudioUrls,
           externalSubUrls: fresh.externalSubUrls,
-          hlsBitrate: snap.hls_bitrate || "no",
+          hlsBitrate: snap.hls_bitrate || "max",
         });
       } catch {
         // Leave controller attempt count incremented; if we hit maxAttempts,

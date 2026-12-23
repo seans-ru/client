@@ -74,7 +74,7 @@ export const DEFAULT_SNAPSHOT: PlayerSnapshot = {
   idle: true,
   file_loaded: false,
   url: "",
-  hls_bitrate: "no",
+  hls_bitrate: "max",
   demuxer_cache_duration: 0,
   last_http_status: null,
   url_expired: false,

@@ -11,6 +11,7 @@ import type { ApiId } from "../../api/types";
 import type { PlaybackResponse } from "../../api/playback";
 import {
   isExternalAudioTrack,
+  resolveHlsBitrateForVariants,
   selectExternalSubUrls,
 } from "./audioTrackHelpers";
 import {
@@ -72,7 +73,7 @@ export function usePlayerOpener({
   fileId,
   episodeId = null,
   sourceId = null,
-  hlsQuality = "no",
+  hlsQuality = "max",
   startAt,
   roomMode,
   mediaId,
@@ -182,6 +183,10 @@ export function usePlayerOpener({
             .filter((t) => isExternalAudioTrack(t) && Boolean(t.url))
             .map((t) => t.url as string);
           const externalSub = selectExternalSubUrls(playback?.subtitle_tracks ?? []);
+          const roomHlsBitrate = resolveHlsBitrateForVariants(
+            hlsQuality,
+            playback?.hls?.variants,
+          );
 
           if (hlsMasterUrl) {
             await progressiveStop().catch(() => {});
@@ -189,7 +194,7 @@ export function usePlayerOpener({
               startAt: from,
               externalAudioUrls: externalAudio,
               externalSubUrls: externalSub,
-              hlsBitrate: hlsQuality || "no",
+              hlsBitrate: roomHlsBitrate,
               preferSubsOff: true,
               maxSeekableSec: null,
             });
@@ -261,6 +266,10 @@ export function usePlayerOpener({
         // with ABR or manual `hls-bitrate`, external audio/sub via node arrays,
         // and server scrub-preview atlas attached via `OpenInfo`.
         if (hlsMasterUrl) {
+          const effectiveHlsBitrate = resolveHlsBitrateForVariants(
+            hlsQuality,
+            playback?.hls?.variants,
+          );
           openedAsProgressiveRef.current = false;
           await progressiveStop().catch(() => {});
           if (cancelled) return;
@@ -268,7 +277,7 @@ export function usePlayerOpener({
             startAt: from,
             externalAudioUrls: externalAudio,
             externalSubUrls: externalSub,
-            hlsBitrate: hlsQuality || "no",
+            hlsBitrate: effectiveHlsBitrate,
             preferSubsOff: true,
             maxSeekableSec: null,
           });

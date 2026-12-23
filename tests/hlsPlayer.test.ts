@@ -9,11 +9,17 @@ import { resolvePlaybackMode, seekLimitFromPlayback } from "../src/features/play
 import { normalizeHlsRefreshToken } from "../src/api/parsing";
 import {
   audioPrefKey,
+  DEFAULT_HLS_QUALITY,
+  findHlsVariantByKey,
+  loadHlsQuality,
   migrateAudioPreference,
   normalizeIso639Lang,
+  resolveHlsBitrateForVariants,
   resolveMpvAudioTrackId,
   resolveMpvSubtitleTrackId,
+  saveHlsQuality,
   selectExternalSubUrls,
+  sortHlsVariantsDesc,
 } from "../src/features/player/audioTrackHelpers";
 import type { PlayerTrack } from "../src/features/player/playerTypes";
 import {
@@ -395,6 +401,43 @@ describe("audio preference read-through migration", () => {
     expect(migrateAudioPreference(canonical, [legacy])).toBe("a-dub");
     // Lazily copied into the canonical key!
     expect(localStorage.getItem(canonical)).toBe("a-dub");
+  });
+
+  it("defaults HLS quality to max (not 240p-first no), migrates legacy no, and resolves variant labels to exact bps", () => {
+    const variants = [
+      { id: "240p", label: "240p", width: 564, height: 240, bandwidth: 542738 },
+      { id: "1080p", label: "1080p", width: 1920, height: 816, bandwidth: 4044418 },
+      { id: "480p", label: "480p", width: 1130, height: 480, bandwidth: 1134926 },
+      { id: "720p", label: "720p", width: 1694, height: 720, bandwidth: 2406533 },
+    ];
+
+    expect(loadHlsQuality()).toBe(DEFAULT_HLS_QUALITY);
+
+    // Legacy "no" stored by previous version migrates to "max" so player never opens at 240p.
+    localStorage.setItem("seans.player.hlsQuality", "no");
+    expect(loadHlsQuality()).toBe("max");
+
+    // Named variant persists and resolves to exact bandwidth of current asset.
+    saveHlsQuality("720p");
+    expect(loadHlsQuality()).toBe("720p");
+    expect(resolveHlsBitrateForVariants("720p", variants)).toBe("2406533");
+    expect(resolveHlsBitrateForVariants("1080p", variants)).toBe("4044418");
+    expect(resolveHlsBitrateForVariants("max", variants)).toBe("max");
+    expect(resolveHlsBitrateForVariants("no", variants)).toBe("max");
+
+    // Legacy numeric bps from another release falls back safely to max instead of picking wrong rung.
+    expect(resolveHlsBitrateForVariants("9999999", variants)).toBe("max");
+    // Legacy numeric bps matching current release resolves to exact bps.
+    expect(resolveHlsBitrateForVariants("2406533", variants)).toBe("2406533");
+
+    expect(sortHlsVariantsDesc(variants).map((v) => v.id)).toEqual([
+      "1080p",
+      "720p",
+      "480p",
+      "240p",
+    ]);
+    expect(findHlsVariantByKey("1080p", variants)?.bandwidth).toBe(4044418);
+    expect(findHlsVariantByKey("1134926", variants)?.id).toBe("480p");
   });
 });
 

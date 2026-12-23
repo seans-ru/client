@@ -134,12 +134,20 @@ impl Default for PlayerSnapshot {
             idle: true,
             file_loaded: false,
             url: String::new(),
-            hls_bitrate: "no".to_string(),
+            hls_bitrate: "max".to_string(),
             demuxer_cache_duration: 0.0,
             last_http_status: None,
             url_expired: false,
         }
     }
+}
+
+/// Track & transport state restored after an in-place HLS quality reload (`loadfile replace`).
+#[derive(Debug, Clone)]
+struct PendingTrackRestore {
+    aid: Option<String>,
+    sid: Option<String>,
+    pause: Option<bool>,
 }
 
 /* ----------------------------------------------------------------- session */
@@ -161,6 +169,7 @@ struct SessionInner {
     app: AppHandle,
     stop: Arc<AtomicBool>,
     snapshot: SharedSnapshot,
+    pending_restore: Arc<Mutex<Option<PendingTrackRestore>>>,
     event_thread: Option<JoinHandle<()>>,
     /// Offscreen render loop (`vo=libmpv` → GL FBO → frame stream).
     render_stop: Arc<AtomicBool>,
@@ -777,9 +786,9 @@ pub fn open(
     // Tear down any previous session *outside* the new one's lock (join-safe).
     destroy();
 
-    let validated_bitrate = match hls_options.hls_bitrate.as_deref() {
+    let validated_bitrate = match hls_options.hls_bitrate.as_deref().map(str::trim) {
+        Some("") | None => "max".to_string(),
         Some(raw) => validate_hls_bitrate(raw)?,
-        None => "no".to_string(),
     };
     let audio_urls: Vec<String> = external_audio_urls
         .into_iter()
@@ -822,12 +831,20 @@ pub fn open(
     let _ = unsafe { api.set_option_string(handle, "osc", "no") };
     let _ = unsafe { api.set_option_string(handle, "input-default-bindings", "no") };
     let _ = unsafe { api.set_option_string(handle, "input-cursor", "no") };
+    // High-quality OpenGL/libmpv scaling and dithering into the RGBA8 FBO.
+    let _ = unsafe { api.set_option_string(handle, "scale", "lanczos") };
+    let _ = unsafe { api.set_option_string(handle, "cscale", "lanczos") };
+    let _ = unsafe { api.set_option_string(handle, "dscale", "lanczos") };
+    let _ = unsafe { api.set_option_string(handle, "correct-downscaling", "yes") };
+    let _ = unsafe { api.set_option_string(handle, "linear-downscaling", "yes") };
+    let _ = unsafe { api.set_option_string(handle, "sigmoid-upscaling", "yes") };
+    let _ = unsafe { api.set_option_string(handle, "dither-depth", "auto") };
     // Slow object storage: buckets.ru roundtrips of several seconds are normal
     // (see the s3-check timeout note in the backend), so give the HTTP layer
     // headroom instead of ffmpeg's few-second default and allow HLS segment retries.
     let _ = unsafe { api.set_option_string(handle, "network-timeout", "60") };
     let _ = unsafe { api.set_option_string(handle, "demuxer-lavf-o", LAVF_DEMUXER_OPTS) };
-    // Adaptive HLS bitrate ("no" = ABR, or manual bps cap).
+    // HLS bitrate selection ("max" = highest quality / 1080p by default, "no" = ABR, or explicit bps cap).
     let _ = unsafe { api.set_option_string(handle, "hls-bitrate", &validated_bitrate) };
 
     // External audio & subtitle tracks via MPV_FORMAT_NODE_ARRAY so colons in
@@ -888,15 +905,24 @@ pub fn open(
     emit_state(&app, &snapshot);
 
     let shared: SharedSnapshot = Arc::new(Mutex::new(snapshot));
+    let pending_restore: Arc<Mutex<Option<PendingTrackRestore>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
 
     let thread_api = api.clone();
     let thread_app = app.clone();
     let thread_stop = stop.clone();
     let thread_snap = shared.clone();
+    let thread_restore = pending_restore.clone();
     let thread_handle = SendHandle(handle);
     let event_thread = std::thread::spawn(move || {
-        event_loop(thread_api, thread_handle, thread_app, thread_stop, thread_snap);
+        event_loop(
+            thread_api,
+            thread_handle,
+            thread_app,
+            thread_stop,
+            thread_snap,
+            thread_restore,
+        );
     });
 
     // Offscreen render loop: mpv → GL → frame stream (page canvas).
@@ -925,6 +951,7 @@ pub fn open(
         app,
         stop,
         snapshot: shared,
+        pending_restore,
         event_thread: Some(event_thread),
         render_stop,
         render_thread: Some(render_thread),
@@ -1176,15 +1203,91 @@ pub fn set_subtitle_track(id: Option<i64>) -> Result<(), String> {
 }
 
 /// Set HLS bitrate selection (`"no"`, `"min"`, `"max"`, or positive integer bps).
+///
+/// libmpv / FFmpeg's HLS demuxer reads `hls-bitrate` only when opening a playlist
+/// (`read_header`); setting the property on an active HLS stream is a no-op.
+/// Therefore, when a media URL is currently open, we set `hls-bitrate` and perform
+/// an in-place `loadfile <url> replace` preserving position, pause state, audio
+/// track, and subtitle track.
 pub fn set_hls_bitrate(bitrate: String) -> Result<(), String> {
     let validated = validate_hls_bitrate(&bitrate)?;
-    with_session(|api, handle, shared| {
-        unsafe { api.set_property_string(handle, "hls-bitrate", &validated)? };
-        if let Ok(mut snap) = shared.lock() {
+    let mut guard = session()
+        .inner
+        .lock()
+        .map_err(|e| format!("player lock: {e}"))?;
+    let inner = guard.as_mut().ok_or("Плеер не запущен")?;
+
+    let api = inner.api.clone();
+    let handle = inner.handle;
+    let shared = inner.snapshot.clone();
+    let app = inner.app.clone();
+    let pending_restore = inner.pending_restore.clone();
+
+    unsafe {
+        api.set_property_string(handle, "hls-bitrate", &validated)?;
+
+        let (url, fallback_pos, fallback_pause, was_loaded) = shared
+            .lock()
+            .map(|s| (s.url.clone(), s.position, s.pause, s.file_loaded))
+            .unwrap_or_default();
+
+        if !url.trim().is_empty() {
+            let pos = api
+                .get_property_f64(handle, "time-pos")
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(fallback_pos);
+            let paused = api
+                .get_property_flag(handle, "pause")
+                .unwrap_or(fallback_pause);
+            let cur_aid = api
+                .get_property_string(handle, "aid")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "no" && s != "auto");
+            let cur_sid = api
+                .get_property_string(handle, "sid")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Ok(mut restore) = pending_restore.lock() {
+                *restore = Some(PendingTrackRestore {
+                    aid: cur_aid,
+                    sid: cur_sid,
+                    pause: Some(paused),
+                });
+            }
+
+            if pos.is_finite() && pos > 0.0 {
+                let _ = api.set_property_string(handle, "start", &format!("{pos:.3}"));
+            } else {
+                let _ = api.set_property_string(handle, "start", "0.000");
+            }
+            let _ = api.set_property_flag(handle, "pause", paused);
+            api.command(handle, &["loadfile", &url, "replace"])?;
+
+            if let Ok(mut snap) = shared.lock() {
+                snap.hls_bitrate = validated;
+                snap.position = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+                snap.pause = paused;
+                snap.eof = false;
+                snap.error = None;
+                snap.url_expired = false;
+                snap.last_http_status = None;
+                if was_loaded {
+                    snap.file_loaded = false;
+                }
+            }
+        } else if let Ok(mut snap) = shared.lock() {
             snap.hls_bitrate = validated;
         }
-        Ok(())
-    })
+
+        if let Ok(snap) = shared.lock() {
+            emit_state(&app, &snap);
+        }
+    }
+    Ok(())
 }
 
 /// Dynamically attach an external subtitle track (`.ass`/`.ssa`/`.srt`/`.vtt`).
@@ -1270,7 +1373,20 @@ pub fn reload(
         .filter(|u| !u.trim().is_empty())
         .collect();
 
-    with_session(|api, handle, shared| unsafe {
+    let mut guard = session()
+        .inner
+        .lock()
+        .map_err(|e| format!("player lock: {e}"))?;
+    let inner = guard.as_mut().ok_or("Плеер не запущен")?;
+    let api = inner.api.clone();
+    let handle = inner.handle;
+    let shared = inner.snapshot.clone();
+    let app = inner.app.clone();
+    if let Ok(mut restore) = inner.pending_restore.lock() {
+        *restore = None;
+    }
+
+    unsafe {
         // Clear previous external track lists before applying the fresh URLs.
         let _ = api.set_property_flag(handle, "audio-files-clr", true);
         let _ = api.set_property_flag(handle, "sub-files-clr", true);
@@ -1303,9 +1419,10 @@ pub fn reload(
             if let Some(br) = validated_bitrate {
                 snap.hls_bitrate = br;
             }
+            emit_state(&app, &snap);
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 pub fn list_tracks() -> Result<Vec<TrackInfo>, String> {
@@ -1415,6 +1532,7 @@ fn event_loop(
     app: AppHandle,
     stop: Arc<AtomicBool>,
     snapshot: SharedSnapshot,
+    pending_restore: Arc<Mutex<Option<PendingTrackRestore>>>,
 ) {
     let handle = handle.0;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -1525,6 +1643,31 @@ fn event_loop(
                 MPV_EVENT_FILE_LOADED
                 | MPV_EVENT_PLAYBACK_RESTART
                 | MPV_EVENT_TRACKS_CHANGED => {
+                    if event_id == MPV_EVENT_FILE_LOADED {
+                        let restore_opt = pending_restore
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
+                        if let Some(restore) = restore_opt {
+                            unsafe {
+                                if let Some(ref aid) = restore.aid {
+                                    let cur = api.get_property_string(handle, "aid").unwrap_or_default();
+                                    if cur.trim() != aid.as_str() {
+                                        let _ = api.set_property_string(handle, "aid", aid);
+                                    }
+                                }
+                                if let Some(ref sid) = restore.sid {
+                                    let cur = api.get_property_string(handle, "sid").unwrap_or_default();
+                                    if cur.trim() != sid.as_str() {
+                                        let _ = api.set_property_string(handle, "sid", sid);
+                                    }
+                                }
+                                if let Some(p) = restore.pause {
+                                    let _ = api.set_property_flag(handle, "pause", p);
+                                }
+                            }
+                        }
+                    }
                     if let Ok(mut snap) = snapshot.lock() {
                         unsafe {
                             refresh_snapshot(&api, handle, &mut snap);

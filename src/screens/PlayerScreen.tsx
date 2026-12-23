@@ -9,7 +9,9 @@ import { useDiscordRpc } from "../features/discord";
 import type { DiscordRoomInfo } from "../features/discord";
 import { useTheIntroDb } from "../features/theintrodb";
 import {
+  findHlsVariantByKey,
   loadHlsQuality,
+  resolveHlsBitrateForVariants,
   resolveMpvAudioTrackId,
   resolveMpvSubtitleTrackId,
   saveHlsQuality,
@@ -375,11 +377,35 @@ export function PlayerScreen({
     return () => window.removeEventListener(SCRUB_ATLAS_EXPIRED_EVENT, onAtlasExpired);
   }, [refreshPlayback]);
 
-  const handleSetHlsBitrate = useCallback((bitrate: string) => {
-    setHlsQuality(bitrate);
-    saveHlsQuality(bitrate);
-    void playerRef.current.setHlsBitrate(bitrate);
-  }, []);
+  const handleSetHlsBitrate = useCallback(
+    (selection: string) => {
+      const trimmed = String(selection ?? "").trim();
+      if (!trimmed) return;
+      const lower = trimmed.toLowerCase();
+      const variants = playback?.hls?.variants;
+      let storedPref = trimmed;
+      let mpvBitrate = trimmed;
+      if (lower === "max" || lower === "no") {
+        storedPref = "max";
+        mpvBitrate = "max";
+      } else if (lower === "min") {
+        storedPref = "min";
+        mpvBitrate = "min";
+      } else {
+        const matched = findHlsVariantByKey(trimmed, variants);
+        if (matched) {
+          storedPref = matched.id || matched.label;
+          mpvBitrate = matched.bandwidth > 0 ? String(matched.bandwidth) : "max";
+        } else {
+          mpvBitrate = resolveHlsBitrateForVariants(trimmed, variants);
+        }
+      }
+      setHlsQuality(storedPref);
+      saveHlsQuality(storedPref);
+      void playerRef.current.setHlsBitrate(mpvBitrate);
+    },
+    [playback?.hls?.variants],
+  );
 
   const handleSelectEpisode = useCallback(
     (episode: PlaybackEpisode) => {

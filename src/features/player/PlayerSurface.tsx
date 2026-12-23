@@ -217,12 +217,13 @@ export function PlayerSurface({
       const rect = el.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
       const rawDpr = window.devicePixelRatio || 1;
-      const clamped = clampCanvasRenderSize(rect.width, rect.height, rawDpr, 1.5, 1920, 1080);
+      const clamped = clampCanvasRenderSize(rect.width, rect.height, rawDpr, 2.0, 1920, 1080);
       if (canvas) {
-        const display = clampCanvasRenderSize(rect.width, rect.height, rawDpr, 2.0, 3840, 2160);
-        if (canvas.width !== display.width || canvas.height !== display.height) {
-          canvas.width = display.width;
-          canvas.height = display.height;
+        // Keep canvas backing dimensions 1:1 with the libmpv FBO so WebGL never
+        // introduces a redundant bilinear resample pass before compositing.
+        if (canvas.width !== clamped.width || canvas.height !== clamped.height) {
+          canvas.width = clamped.width;
+          canvas.height = clamped.height;
         }
       }
       void player.syncSize({

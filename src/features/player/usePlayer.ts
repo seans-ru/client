@@ -330,7 +330,13 @@ export function usePlayer(): UsePlayerState {
     [wrap],
   );
   const setHlsBitrate = useCallback(
-    (bitrate: string) => wrap(() => playerSetHlsBitrate(bitrate)),
+    (bitrate: string) =>
+      wrap(async () => {
+        if (lastUrlRef.current) {
+          lastUrlRef.current.hlsBitrate = bitrate;
+        }
+        await playerSetHlsBitrate(bitrate);
+      }),
     [wrap],
   );
   const addSubtitle = useCallback(

@@ -267,6 +267,11 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                     "-x264-params".into(),
                     "aq-mode=3:aq-strength=0.9:psy-rd=0.4,0:deblock=-1,-1".into(),
                 ]);
+            } else {
+                args.extend([
+                    "-x264-params".into(),
+                    "aq-mode=3:aq-strength=0.9:deblock=-1,-1".into(),
+                ]);
             }
             args.extend([
                 "-b:v".into(),
@@ -280,7 +285,7 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-keyint_min".into(),
                 gop.to_string(),
                 "-sc_threshold".into(),
-                "0".into(),
+                "40".into(),
                 "-bf".into(),
                 "3".into(),
             ]);
@@ -292,13 +297,15 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-level:v".into(),
                 level_str,
                 "-preset".into(),
-                "p4".into(),
+                "p6".into(),
                 "-tune".into(),
                 "hq".into(),
                 "-rc".into(),
                 "vbr".into(),
                 "-multipass".into(),
-                "qres".into(),
+                "fullres".into(),
+                "-cq".into(),
+                "19".into(),
                 "-b:v".into(),
                 format!("{}k", rung.avg_kbps),
                 "-maxrate".into(),
@@ -312,11 +319,9 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-aq-strength".into(),
                 "8".into(),
                 "-rc-lookahead".into(),
-                "16".into(),
+                "32".into(),
                 "-g".into(),
                 gop.to_string(),
-                "-no-scenecut".into(),
-                "1".into(),
                 "-forced-idr".into(),
                 "1".into(),
                 "-bf".into(),
@@ -401,7 +406,7 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-bufsize".into(),
                 format!("{}k", rung.bufsize_kbps),
                 "-x265-params".into(),
-                format!("keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0:repeat-headers=1:log-level=error"),
+                format!("keyint={gop}:min-keyint={gop}:scenecut=40:open-gop=0:repeat-headers=1:aq-mode=3:aq-strength=0.9:psy-rd=2.0,0.7:log-level=error"),
                 "-pix_fmt".into(),
                 pix.into(),
             ]);
@@ -412,6 +417,11 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
             } else {
                 "main"
             };
+            let nvenc_pix = if params.keep_10bit_hevc {
+                "p010le"
+            } else {
+                "yuv420p"
+            };
             args.extend([
                 "-profile:v".into(),
                 hevc_prof.into(),
@@ -420,13 +430,15 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-level".into(),
                 level_str,
                 "-preset".into(),
-                "p5".into(),
+                "p6".into(),
                 "-tune".into(),
                 "hq".into(),
                 "-rc".into(),
                 "vbr".into(),
                 "-multipass".into(),
-                "qres".into(),
+                "fullres".into(),
+                "-cq".into(),
+                "19".into(),
                 "-b:v".into(),
                 format!("{}k", rung.avg_kbps),
                 "-maxrate".into(),
@@ -438,13 +450,11 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-temporal-aq".into(),
                 "1".into(),
                 "-aq-strength".into(),
-                "8".into(),
+                "9".into(),
                 "-rc-lookahead".into(),
-                "24".into(),
+                "32".into(),
                 "-g".into(),
                 gop.to_string(),
-                "-no-scenecut".into(),
-                "1".into(),
                 "-forced-idr".into(),
                 "1".into(),
                 "-bf".into(),
@@ -452,7 +462,7 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
                 "-b_ref_mode".into(),
                 "middle".into(),
                 "-pix_fmt".into(),
-                "p010le".into(),
+                nvenc_pix.into(),
             ]);
         }
         VideoEncoder::HevcQsv => {
@@ -509,11 +519,21 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
 
     let pix_fmt = match encoder {
         VideoEncoder::H264Qsv | VideoEncoder::HevcQsv => "nv12",
-        VideoEncoder::HevcNvenc => "p010le",
+        VideoEncoder::HevcNvenc => {
+            if params.keep_10bit_hevc { "p010le" } else { "yuv420p" }
+        }
         VideoEncoder::Libx265 => {
             if params.keep_10bit_hevc { "yuv420p10le" } else { "yuv420p" }
         }
         _ => "yuv420p",
+    };
+
+    // Force BT.709 VUI (primaries/transfer/matrix/limited range) into fMP4 init.mp4;
+    // without this bitstream filter FFmpeg drops color_primaries and color_transfer on fMP4 HLS.
+    let vui_bsf = if encoder.is_hevc() {
+        "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
+    } else {
+        "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
     };
 
     args.extend([
@@ -531,6 +551,8 @@ pub fn build_video_hls_args(params: &VideoEncodeParams) -> Result<Vec<String>, S
         "bt709".into(),
         "-color_range".into(),
         "tv".into(),
+        "-bsf:v".into(),
+        vui_bsf.into(),
         "-progress".into(),
         "pipe:1".into(),
         "-nostats".into(),
@@ -927,25 +949,25 @@ mod tests {
         assert!(vf_anime.contains("dither=error_diffusion"));
         assert!(anime_ok.contains(&"-x264-params".to_string()));
 
-        // HEVC uses hvc1 tag
+        // HEVC uses hvc1 tag and hevc_metadata VUI bitstream filter
         let hevc_rung = LadderRung {
             name: "1080p".to_string(),
             width: 1920,
             height: 1080,
-            avg_kbps: 3000,
-            maxrate_kbps: 3800,
-            bufsize_kbps: 6000,
+            avg_kbps: 8000,
+            maxrate_kbps: 11000,
+            bufsize_kbps: 16000,
             codec_family: "hevc",
         };
         let hevc_ok = build_video_hls_args(&VideoEncodeParams {
             input_path: "C:/movie.mkv".into(),
             out_dir: "C:/tmp/v/1080p".into(),
-            rung: hevc_rung,
+            rung: hevc_rung.clone(),
             encoder: VideoEncoder::Libx265,
             profile: VideoProfile::Hevc,
             hdr_kind: HdrKind::Sdr,
             cfr_rational: "24".into(),
-            segment_duration_sec: 4,
+            segment_duration_sec: 8,
             has_zscale: true,
             keep_10bit_hevc: false,
             cpu_preset: "medium".into(),
@@ -954,6 +976,30 @@ mod tests {
         .unwrap();
         assert!(hevc_ok.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
         assert!(hevc_ok.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(hevc_ok.iter().any(|a| a.contains("hevc_metadata=colour_primaries=1")));
+        assert!(hevc_ok.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+
+        // HEVC NVENC 8-bit uses main / yuv420p, enables -cq, omits -no-scenecut, writes BT.709 VUI
+        let nvenc_hevc_8bit = build_video_hls_args(&VideoEncodeParams {
+            input_path: "C:/movie.mkv".into(),
+            out_dir: "C:/tmp/v/1080p".into(),
+            rung: hevc_rung,
+            encoder: VideoEncoder::HevcNvenc,
+            profile: VideoProfile::Hevc,
+            hdr_kind: HdrKind::Sdr,
+            cfr_rational: "24000/1001".into(),
+            segment_duration_sec: 8,
+            has_zscale: true,
+            keep_10bit_hevc: false,
+            cpu_preset: "medium".into(),
+            src_is_10bit: false,
+        })
+        .unwrap();
+        assert!(nvenc_hevc_8bit.windows(2).any(|w| w == ["-profile:v", "main"]));
+        assert!(nvenc_hevc_8bit.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(nvenc_hevc_8bit.windows(2).any(|w| w == ["-cq", "19"]));
+        assert!(!nvenc_hevc_8bit.iter().any(|a| a == "-no-scenecut"));
+        assert!(nvenc_hevc_8bit.iter().any(|a| a.contains("hevc_metadata=colour_primaries=1")));
     }
 
     #[test]

@@ -624,14 +624,18 @@ pub fn cap_ladder(
         _ => effective_h,
     };
 
+    // Per-rung target bitrates (name, height, avg_kbps, maxrate_kbps, bufsize_kbps).
+    // Calibrated for BluRay-grade 1080p fidelity while staying well under S3 single-part limits:
+    // at 16 Mbps maxrate and 8s HLS segments, each segment is <= 16 MiB (< 32 MiB chunk limit).
+    let cinemascope_boost = dar >= 1.85;
     let mut steps: Vec<(&str, u32, u32, u32, u32)> = if hevc {
         vec![
-            ("240p", 240, 240, 300, 480),
-            ("480p", 480, 700, 900, 1400),
-            ("720p", 720, 1700, 2100, 3400),
-            ("1080p", 1080, 3000, 3800, 6000),
-            ("1440p", 1440, 5500, 7000, 11000),
-            ("2160p", 2160, 9500, 12000, 19000),
+            ("240p", 240, 450, 600, 960),
+            ("480p", 480, if cinemascope_boost { 1800 } else { 1500 }, if cinemascope_boost { 2400 } else { 2000 }, 3600),
+            ("720p", 720, if cinemascope_boost { 4200 } else { 3500 }, if cinemascope_boost { 5600 } else { 4800 }, 8400),
+            ("1080p", 1080, 8000, 11000, 16000),
+            ("1440p", 1440, 12000, 16000, 22000),
+            ("2160p", 2160, 20000, 26000, 36000),
         ]
     } else {
         let boost = |kbps: u32| -> u32 {
@@ -642,12 +646,12 @@ pub fn cap_ladder(
             }
         };
         vec![
-            ("240p", 240, boost(400), boost(500), boost(800)),
-            ("480p", 480, boost(1200), boost(1500), boost(2400)),
-            ("720p", 720, boost(2800), boost(3500), boost(5600)),
-            ("1080p", 1080, boost(5000), boost(6250), boost(10000)),
-            ("1440p", 1440, boost(9000), boost(11200), boost(18000)),
-            ("2160p", 2160, boost(16000), boost(20000), boost(32000)),
+            ("240p", 240, boost(600), boost(800), boost(1200)),
+            ("480p", 480, boost(if cinemascope_boost { 2400 } else { 2000 }), boost(if cinemascope_boost { 3200 } else { 2600 }), boost(4800)),
+            ("720p", 720, boost(if cinemascope_boost { 5400 } else { 4500 }), boost(if cinemascope_boost { 7200 } else { 6000 }), boost(10800)),
+            ("1080p", 1080, boost(9500), boost(12800), boost(18000)),
+            ("1440p", 1440, boost(15000), boost(19000), boost(26000)),
+            ("2160p", 2160, boost(24000), boost(30000), boost(40000)),
         ]
     };
 
@@ -715,6 +719,86 @@ pub fn cap_ladder(
             }
         })
         .collect()
+}
+
+/// Estimate video stream bitrate (kbps) from a `ProbeResult`, falling back to container bitrate minus audio tracks
+/// when `ffprobe` omits per-stream `bit_rate` (common for Matroska MKV containers).
+pub fn estimate_source_video_kbps(probe: &ProbeResult) -> Option<u32> {
+    if let Some(bps) = probe
+        .video_streams
+        .first()
+        .and_then(|v| v.bitrate)
+        .filter(|&b| b >= 200_000)
+    {
+        return Some((bps / 1000) as u32);
+    }
+    let total_bps = probe.bitrate.filter(|&b| b > 0).or_else(|| {
+        if probe.size_bytes > 0 && probe.duration_sec > 1.0 {
+            Some(((probe.size_bytes as f64 * 8.0) / probe.duration_sec) as u64)
+        } else {
+            None
+        }
+    })?;
+    let known_audio_bps: u64 = probe
+        .audio_streams
+        .iter()
+        .filter_map(|a| a.bitrate)
+        .sum();
+    let est_audio_bps = if known_audio_bps > 0 {
+        known_audio_bps
+    } else {
+        probe.audio_streams.len() as u64 * 384_000
+    };
+    let video_bps = total_bps.saturating_sub(est_audio_bps);
+    if video_bps >= 200_000 {
+        Some((video_bps / 1000) as u32)
+    } else {
+        None
+    }
+}
+
+/// Adapt top-rung bitrate to the source video bitrate (in kbps) so low-bitrate web rips are not bloated
+/// while high-bitrate BluRay rips (e.g. 10+ Mbps) get generous bitrate for transparent fidelity.
+pub fn adapt_rung_bitrates_to_source(
+    rungs: &mut [LadderRung],
+    src_video_kbps: Option<u32>,
+    hevc: bool,
+) {
+    let Some(src_kbps) = src_video_kbps.filter(|&k| k >= 400) else {
+        return;
+    };
+    for rung in rungs.iter_mut() {
+        let is_full_hd_or_above =
+            matches!(rung.name.as_str(), "1080p" | "1440p" | "2160p") || rung.height >= 1080;
+        if !is_full_hd_or_above {
+            continue;
+        }
+        // High-bitrate 1080p BluRay (>= 9 Mbps source): give HEVC 1080p extra headroom up to 9500k avg.
+        let is_1080_rung = rung.name == "1080p" || rung.height <= 1080;
+        if is_1080_rung && hevc && src_kbps >= 9000 {
+            let blu_avg = ((src_kbps as f64 * 0.85).round() as u32).clamp(8000, 9500);
+            if blu_avg > rung.avg_kbps {
+                rung.avg_kbps = blu_avg;
+                rung.maxrate_kbps = (blu_avg * 135 / 100).max(blu_avg + 2000);
+                rung.bufsize_kbps = (rung.maxrate_kbps * 150 / 100).max(rung.bufsize_kbps);
+            }
+            continue;
+        }
+        // Lightweight source: avoid inflating far beyond the source bitrate, keeping a clean floor.
+        let floor_avg = if hevc {
+            if is_1080_rung { 4000 } else { 6000 }
+        } else if is_1080_rung {
+            5000
+        } else {
+            8000
+        };
+        let ceiling_avg = ((src_kbps as f64 * 1.25).round() as u32).max(floor_avg);
+        if ceiling_avg < rung.avg_kbps {
+            rung.avg_kbps = ceiling_avg;
+            rung.maxrate_kbps = (ceiling_avg * 135 / 100).max(ceiling_avg + 1200);
+            rung.bufsize_kbps = (rung.maxrate_kbps * 150 / 100).max(rung.bufsize_kbps);
+        }
+    }
 }
 
 /// Pure parser for `ffprobe -print_format json -show_format -show_streams -show_chapters`.
@@ -1211,5 +1295,20 @@ mod tests {
         let info = parse_init_probe_json(bogus).unwrap();
         assert!(info.fps < 240.0);
         assert!((info.fps - 24.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bluray_1080p_ladder_gets_high_bitrate_and_adapts_to_light_sources() {
+        let mut bluray = cap_ladder(1920, 816, 1, 1, None, true, false, "hevc");
+        adapt_rung_bitrates_to_source(&mut bluray, Some(11_200), true);
+        let top = bluray.iter().find(|r| r.name == "1080p").unwrap();
+        assert!(top.avg_kbps >= 8500, "expected generous BluRay 1080p HEVC avg_kbps, got {}", top.avg_kbps);
+        assert!(top.maxrate_kbps >= 12000);
+        assert!(top.bufsize_kbps >= 16000);
+
+        let mut light_rip = cap_ladder(1920, 1080, 1, 1, None, true, false, "hevc");
+        adapt_rung_bitrates_to_source(&mut light_rip, Some(2_500), true);
+        let light_top = light_rip.iter().find(|r| r.name == "1080p").unwrap();
+        assert!(light_top.avg_kbps >= 4000 && light_top.avg_kbps < 8000);
     }
 }
