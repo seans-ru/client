@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -16,12 +16,13 @@ pub const MAX_SINGLE_PART_BYTES: u64 = 120 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 2;
 /// Backend `/api/admin/uploads/{id}/presign` accepts up to 500 items per call.
 pub const PRESIGN_BATCH_SIZE: usize = 400;
-/// Files up to 16 MiB are buffered in RAM so reqwest sends them in one contiguous TLS write.
-const RAM_BUFFER_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
-/// Streaming chunk size for objects larger than `RAM_BUFFER_LIMIT_BYTES` (keeps RAM flat & progress live).
+/// Files up to 64 MiB are read into `Bytes` so `hyper` sends exact `Content-Length`
+/// (never chunked) with contiguous TLS writes — eliminates `wrap_stream` stalls on 32–48 MiB chunks.
+const RAM_BUFFER_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+/// Streaming chunk size for rare objects larger than `RAM_BUFFER_LIMIT_BYTES`.
 const STREAM_CHUNK_BYTES: usize = 512 * 1024;
 
-const RETRY_DELAYS_MS: &[u64] = &[1_000, 3_000, 8_000, 18_000];
+const RETRY_DELAYS_MS: &[u64] = &[1_500, 4_000, 10_000, 20_000];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresignRequestItem {
@@ -58,7 +59,7 @@ pub struct UploadEpisodeSlot {
     pub s3_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UploadInitResponse {
     pub session_id: String,
     pub media_item_id: String,
@@ -244,9 +245,10 @@ pub fn cache_control_for_key(key: &str) -> &'static str {
 }
 
 /// Collect all files inside an episode directory, validate `< 120 MiB`, and sort in strict upload order:
-/// 1. Media chunk files (largest first for smooth throughput, then smaller) and playlists
-/// 2. `checksums.sha256`
-/// 3. Strictly last: `manifest.json`
+/// 1. Quick small files (`< 2 MiB`: playlists, init.mp4, subtitles, sprites) first so progress starts immediately
+/// 2. Large media chunk files sorted by descending size (stable parallel utilization)
+/// 3. `checksums.sha256`
+/// 4. Strictly last: `manifest.json`
 pub fn collect_ordered_episode_files(episode_dir: &Path) -> Result<Vec<LocalArtifactFile>, String> {
     let mut files = Vec::new();
     walk_artifacts(episode_dir, episode_dir, &mut files)?;
@@ -263,10 +265,19 @@ pub fn collect_ordered_episode_files(episode_dir: &Path) -> Result<Vec<LocalArti
     }
 
     files.sort_by(|a, b| {
-        a.is_manifest
-            .cmp(&b.is_manifest)
-            .then_with(|| a.is_checksums.cmp(&b.is_checksums))
-            // Upload bigger objects first so throughput stabilizes immediately and tail is small metadata files.
+        let bucket = |f: &LocalArtifactFile| -> u8 {
+            if f.is_manifest {
+                3
+            } else if f.is_checksums {
+                2
+            } else if f.size_bytes < 2 * 1024 * 1024 {
+                0 // fast small files first for immediate visible movement
+            } else {
+                1 // large media chunks
+            }
+        };
+        bucket(a)
+            .cmp(&bucket(b))
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
             .then_with(|| a.relative_key.cmp(&b.relative_key))
     });
@@ -323,23 +334,36 @@ fn studio_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Persistent keep-alive HTTP client for backend API + S3 presigned PUTs.
-/// Configured with `pool_max_idle_per_host >= 16` and `tcp_nodelay(true)` so every worker
-/// reuses warm TLS connections instead of doing a fresh TCP+TLS handshake per object.
-pub fn studio_http_client(max_concurrency: usize) -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(240))
-        .pool_idle_timeout(Duration::from_secs(120))
-        .pool_max_idle_per_host(max_concurrency.clamp(4, 32).max(16))
-        .tcp_nodelay(true)
-        .http2_adaptive_window(true)
-        .user_agent("seans-studio/0.1")
-        .build()
-        .expect("failed to build reqwest client")
+/// Single process-wide persistent HTTP/1.1 keep-alive client shared across ALL upload sessions,
+/// ALL episodes, and ALL presigned PUT requests.
+///
+/// Why `http1_only()` instead of HTTP/2 on `s3.buckets.ru`:
+/// `s3.buckets.ru` negotiates ALPN `h2`, which collapses all concurrent PUT streams into a
+/// single TCP connection where flow-control stalls on one large chunk block the other streams.
+/// With `http1_only()` + `pool_max_idle_per_host(24)` + `tcp_nodelay(true)`, every active worker
+/// gets its own persistent TLS connection without head-of-line blocking or per-request handshakes.
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(180))
+            .pool_idle_timeout(Duration::from_secs(180))
+            .pool_max_idle_per_host(24)
+            .tcp_nodelay(true)
+            .http1_only()
+            .user_agent("seans-studio/0.1")
+            .build()
+            .expect("failed to build shared reqwest client")
+    })
 }
 
-/// Backward-compatible agent wrapper type kept for call sites expecting `api_agent()`.
+#[allow(dead_code)]
+pub fn studio_http_client(_max_concurrency: usize) -> reqwest::Client {
+    shared_http_client().clone()
+}
+
+/// Shared keep-alive client handle passed across studio API/upload call sites.
 #[derive(Clone)]
 pub struct ApiClient {
     pub inner: reqwest::Client,
@@ -347,7 +371,7 @@ pub struct ApiClient {
 
 pub fn api_agent() -> ApiClient {
     ApiClient {
-        inner: studio_http_client(16),
+        inner: shared_http_client().clone(),
     }
 }
 
@@ -659,34 +683,141 @@ pub fn classify_put_status(status: Option<u16>) -> RetryDecision {
 }
 
 enum PutOutcome {
-    Uploaded { elapsed: Duration },
+    Uploaded { elapsed: Duration, bytes: u64 },
     UrlExpired(String),
     Failed(String),
     Cancelled,
 }
 
-/// Adaptive concurrency gate tuned for S3-compatible stores like `s3.buckets.ru`
-/// where 3+ concurrent PUTs can trigger nginx/S3 stalls and read timeouts.
-/// Starts at `max_workers` and automatically backs down to 2 → 1 on timeouts/stalls,
-/// then recovers gradually after consecutive fast PUTs.
-struct AdaptiveGate {
+/// Throughput-driven AIMD adaptive concurrency controller for S3 uploads (slow-start + probing).
+///
+/// Starts conservatively (2 concurrent PUTs) and probes upward (+1 worker per healthy window)
+/// as long as aggregate throughput does not degrade. Immediately backs down on timeouts, 429/503,
+/// or throughput drops after adding a worker, with cooldown hysteresis to prevent oscillation.
+struct ThroughputGateState {
+    current_limit: usize,
     max_workers: usize,
-    effective: AtomicUsize,
-    active: AtomicUsize,
-    fast_streak: AtomicUsize,
-    sem: tokio::sync::Semaphore,
+    active: usize,
+    /// Whether the last limit increase is currently being evaluated against `prev_window_bps`.
+    probing_increase: bool,
+    prev_window_bps: f64,
+    window_bytes: u64,
+    window_completed: u32,
+    window_put_secs: f64,
+    window_stalls: u32,
+    window_started: Instant,
+    cooldown_until: Instant,
 }
 
-impl AdaptiveGate {
+impl ThroughputGateState {
     fn new(max_workers: usize) -> Self {
-        let cap = max_workers.clamp(1, 8);
+        let cap = max_workers.clamp(1, 12);
+        let initial = cap.min(2);
         Self {
+            current_limit: initial,
             max_workers: cap,
-            effective: AtomicUsize::new(cap),
-            active: AtomicUsize::new(0),
-            fast_streak: AtomicUsize::new(0),
-            sem: tokio::sync::Semaphore::new(cap),
+            active: 0,
+            probing_increase: false,
+            prev_window_bps: 0.0,
+            window_bytes: 0,
+            window_completed: 0,
+            window_put_secs: 0.0,
+            window_stalls: 0,
+            window_started: Instant::now(),
+            cooldown_until: Instant::now(),
         }
+    }
+
+    fn reset_window(&mut self, now: Instant) {
+        self.window_bytes = 0;
+        self.window_completed = 0;
+        self.window_put_secs = 0.0;
+        self.window_stalls = 0;
+        self.window_started = now;
+    }
+
+    /// Evaluate a completed PUT against the current window; returns updated `current_limit`.
+    fn record_success(&mut self, elapsed: Duration, bytes: u64, now: Instant) -> usize {
+        let secs = elapsed.as_secs_f64().max(0.05);
+        if elapsed >= Duration::from_secs(22) {
+            self.record_stall(true, now);
+            return self.current_limit;
+        }
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        self.window_completed += 1;
+        self.window_put_secs += secs;
+
+        let win_secs = now.saturating_duration_since(self.window_started).as_secs_f64();
+        let ready_to_eval = self.window_completed >= 4 || (win_secs >= 6.0 && self.window_completed >= 2);
+        if !ready_to_eval {
+            return self.current_limit;
+        }
+        if now < self.cooldown_until {
+            self.reset_window(now);
+            return self.current_limit;
+        }
+
+        let cur_bps = self.window_bytes as f64 / win_secs.max(0.1);
+        let avg_put_sec = self.window_put_secs / self.window_completed.max(1) as f64;
+
+        // If individual PUTs became very slow (>14s avg), step down instead of adding load.
+        if avg_put_sec >= 14.0 || self.window_stalls > 0 {
+            self.record_stall(false, now);
+            return self.current_limit;
+        }
+
+        if self.current_limit < self.max_workers {
+            // If we just probed +1 worker and aggregate throughput dropped noticeably, roll back.
+            if self.probing_increase && self.prev_window_bps > 0.0 && cur_bps < self.prev_window_bps * 0.78 {
+                self.current_limit = self.current_limit.saturating_sub(1).max(1);
+                self.probing_increase = false;
+                self.prev_window_bps = cur_bps.max(self.prev_window_bps);
+                self.cooldown_until = now + Duration::from_secs(15);
+            } else {
+                // Throughput held or improved -> probe +1 more worker!
+                self.prev_window_bps = cur_bps;
+                self.current_limit += 1;
+                self.probing_increase = true;
+            }
+        } else {
+            self.probing_increase = false;
+            self.prev_window_bps = cur_bps;
+        }
+
+        self.reset_window(now);
+        self.current_limit
+    }
+
+    fn record_stall(&mut self, severe: bool, now: Instant) -> usize {
+        self.probing_increase = false;
+        self.prev_window_bps = 0.0;
+        self.window_stalls += 1;
+        self.current_limit = if severe {
+            (self.current_limit / 2).max(1)
+        } else {
+            self.current_limit.saturating_sub(1).max(1)
+        };
+        self.cooldown_until = now + Duration::from_secs(10);
+        self.reset_window(now);
+        self.current_limit
+    }
+}
+
+struct ThroughputGate {
+    state: Mutex<ThroughputGateState>,
+    notify: tokio::sync::Notify,
+}
+
+impl ThroughputGate {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            state: Mutex::new(ThroughputGateState::new(max_workers)),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn current_limit(&self) -> usize {
+        self.state.lock().map(|s| s.current_limit).unwrap_or(1)
     }
 
     async fn acquire(&self, cancel: &AtomicBool) -> bool {
@@ -694,77 +825,98 @@ impl AdaptiveGate {
             if cancel.load(Ordering::SeqCst) {
                 return false;
             }
-            let permit = match self.sem.acquire().await {
-                Ok(p) => p,
-                Err(_) => return false,
+            let wait_needed = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active < st.current_limit {
+                    st.active += 1;
+                    false
+                } else {
+                    true
+                }
             };
-            let cur_active = self.active.load(Ordering::SeqCst);
-            let cur_eff = self.effective.load(Ordering::SeqCst);
-            if cur_active < cur_eff {
-                self.active.fetch_add(1, Ordering::SeqCst);
-                permit.forget();
+            if !wait_needed {
                 return true;
             }
-            // Effective limit was temporarily lowered below max_workers; back off briefly.
-            drop(permit);
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
         }
     }
 
     fn release(&self) {
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        self.sem.add_permits(1);
+        if let Ok(mut st) = self.state.lock() {
+            st.active = st.active.saturating_sub(1);
+        }
+        self.notify.notify_one();
     }
 
-    fn record_success(&self, elapsed: Duration) {
-        if elapsed >= Duration::from_secs(12) {
-            self.record_slow_or_stall();
-            return;
-        }
-        if elapsed <= Duration::from_secs(5) {
-            let streak = self.fast_streak.fetch_add(1, Ordering::SeqCst) + 1;
-            if streak >= 4 {
-                self.fast_streak.store(0, Ordering::SeqCst);
-                let cur = self.effective.load(Ordering::SeqCst);
-                if cur < self.max_workers {
-                    self.effective.store((cur + 1).min(self.max_workers), Ordering::SeqCst);
-                }
+    fn record_success(&self, elapsed: Duration, bytes: u64) {
+        let before = self.current_limit();
+        let after = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.record_success(elapsed, bytes, Instant::now())
+        };
+        if after > before {
+            for _ in 0..(after - before) {
+                self.notify.notify_one();
             }
         }
     }
 
-    fn record_slow_or_stall(&self) {
-        self.fast_streak.store(0, Ordering::SeqCst);
-        let cur = self.effective.load(Ordering::SeqCst);
-        let next = if cur > 2 {
-            2
-        } else if cur > 1 {
-            1
-        } else {
-            1
-        };
-        self.effective.store(next, Ordering::SeqCst);
+    fn record_stall(&self, severe: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.record_stall(severe, Instant::now());
+        }
     }
 }
 
-/// Upload a list of presigned files using an async `reqwest`/Tokio worker pool with
-/// persistent TLS keep-alive connections, live byte-level progress reporting, and
-/// adaptive concurrency throttling for `s3.buckets.ru`.
+/// Upload a list of presigned files using the shared keep-alive `reqwest`/Tokio worker pool,
+/// live byte-level progress reporting (monotonically without 0-drop on retries), and
+/// throughput-driven AIMD adaptive concurrency scaling.
 pub fn upload_presigned_batch<FUploaded, FProgress>(
-    _agent: &ApiClient,
+    agent: &ApiClient,
     files: &[(LocalArtifactFile, PresignedSlot)],
     already_uploaded: &HashSet<String>,
     concurrency: usize,
     cancel: &Arc<AtomicBool>,
-    mut on_file_uploaded: FUploaded,
+    on_file_uploaded: FUploaded,
     mut on_progress: FProgress,
 ) -> UploadBatchSummary
 where
     FUploaded: FnMut(&str),
     FProgress: FnMut(usize, usize, u64, u64, f64),
 {
+    let mut on_stats = |done: usize, total: usize, up_b: u64, tot_b: u64, bps: f64, _workers: usize| {
+        on_progress(done, total, up_b, tot_b, bps);
+    };
+    upload_presigned_batch_with_stats(
+        agent,
+        files,
+        already_uploaded,
+        concurrency,
+        cancel,
+        on_file_uploaded,
+        &mut on_stats,
+    )
+}
+
+/// Same as `upload_presigned_batch`, additionally reporting the live adaptive worker limit.
+pub fn upload_presigned_batch_with_stats<FUploaded, FProgress>(
+    _agent: &ApiClient,
+    files: &[(LocalArtifactFile, PresignedSlot)],
+    already_uploaded: &HashSet<String>,
+    concurrency: usize,
+    cancel: &Arc<AtomicBool>,
+    mut on_file_uploaded: FUploaded,
+    on_progress: &mut FProgress,
+) -> UploadBatchSummary
+where
+    FUploaded: FnMut(&str),
+    FProgress: FnMut(usize, usize, u64, u64, f64, usize),
+{
     let total_files = files.len();
-    let workers = concurrency.clamp(1, 8);
+    let max_workers = concurrency.clamp(1, 12);
     let started = Instant::now();
 
     let mut queue_items = VecDeque::new();
@@ -782,11 +934,13 @@ where
 
     let total_bytes: u64 = files.iter().map(|(l, _)| l.size_bytes).sum();
     let to_upload_count = queue_items.len();
-    let pool_workers = workers.min(to_upload_count.max(1));
+    let pool_workers = max_workers.min(to_upload_count.max(1));
 
     let queue = Arc::new(tokio::sync::Mutex::new(queue_items));
     let done_files = Arc::new(AtomicU64::new(skipped as u64));
     let done_bytes = Arc::new(AtomicU64::new(initial_bytes));
+    // Monotonic high-water mark of bytes currently being transferred across active workers;
+    // never visually collapses to zero on a single transient retry.
     let in_flight_bytes = Arc::new(AtomicU64::new(0));
     let expired_flag = Arc::new(AtomicBool::new(false));
     let failures: Arc<tokio::sync::Mutex<Vec<UploadFailure>>> =
@@ -795,8 +949,9 @@ where
         Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let newly_uploaded = Arc::new(AtomicU64::new(0));
 
-    let client = studio_http_client(workers);
-    let gate = Arc::new(AdaptiveGate::new(workers));
+    // Reuse the single process-wide persistent keep-alive client (never recreated per batch!).
+    let client = shared_http_client().clone();
+    let gate = Arc::new(ThroughputGate::new(pool_workers));
 
     studio_runtime().block_on(async {
         let mut set = tokio::task::JoinSet::new();
@@ -846,8 +1001,8 @@ where
                     gate.release();
 
                     match outcome {
-                        PutOutcome::Uploaded { elapsed } => {
-                            gate.record_success(elapsed);
+                        PutOutcome::Uploaded { elapsed, bytes } => {
+                            gate.record_success(elapsed, bytes);
                             done_files.fetch_add(1, Ordering::Relaxed);
                             done_bytes.fetch_add(local.size_bytes, Ordering::Relaxed);
                             newly_uploaded.fetch_add(1, Ordering::Relaxed);
@@ -888,6 +1043,7 @@ where
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let transferred = cur_bytes.saturating_sub(initial_bytes);
             let speed = transferred as f64 / elapsed;
+            let cur_workers = gate.current_limit();
 
             // Drain newly completed keys incrementally so checkpoint updates live during upload.
             let fresh_keys: Vec<String> = {
@@ -905,7 +1061,7 @@ where
             }
 
             if last_report.elapsed() >= Duration::from_millis(250) {
-                on_progress(cur_files, total_files, cur_bytes, total_bytes, speed);
+                on_progress(cur_files, total_files, cur_bytes, total_bytes, speed, cur_workers);
                 last_report = Instant::now();
             }
 
@@ -915,7 +1071,6 @@ where
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        drained_keys
     });
 
     let final_files = done_files.load(Ordering::Relaxed) as usize;
@@ -923,7 +1078,7 @@ where
     let final_newly = newly_uploaded.load(Ordering::Relaxed);
     let elapsed_sec = started.elapsed().as_secs_f64().max(0.001);
     let avg_bps = final_bytes.saturating_sub(initial_bytes) as f64 / elapsed_sec;
-    on_progress(final_files, total_files, final_bytes, total_bytes, avg_bps);
+    on_progress(final_files, total_files, final_bytes, total_bytes, avg_bps, gate.current_limit());
 
     let failed = studio_runtime().block_on(async { failures.lock().await.clone() });
     let cancelled = cancel.load(Ordering::SeqCst);
@@ -946,16 +1101,16 @@ async fn put_file_with_retry(
     slot: &PresignedSlot,
     cancel: &AtomicBool,
     in_flight_bytes: &Arc<AtomicU64>,
-    gate: &AdaptiveGate,
+    gate: &ThroughputGate,
 ) -> PutOutcome {
+    let mut carried_in_flight = 0u64;
     for attempt in 0..=RETRY_DELAYS_MS.len() {
         if cancel.load(Ordering::SeqCst) {
+            in_flight_bytes.fetch_sub(carried_in_flight, Ordering::Relaxed);
             return PutOutcome::Cancelled;
         }
 
         let attempt_started = Instant::now();
-        let in_flight_before = in_flight_bytes.fetch_add(0, Ordering::Relaxed);
-        let _ = in_flight_before;
         let progress_added = Arc::new(AtomicU64::new(0));
 
         let req = client.put(&slot.put_url);
@@ -971,21 +1126,54 @@ async fn put_file_with_retry(
             req = req.header("Content-Type", local.content_type.as_str());
         }
 
+        // Smoothly ramp reported in-flight bytes while `.send().await` is on the wire
+        // so large chunks (20-48 MiB) show live progress rather than frozen 0 until 200 OK.
+        let target_wire = ((local.size_bytes as f64) * 0.90) as u64;
+        let ticker_stop = Arc::new(AtomicBool::new(false));
+        let ticker_handle = {
+            let in_f = in_flight_bytes.clone();
+            let added = progress_added.clone();
+            let stop = ticker_stop.clone();
+            tokio::spawn(async move {
+                let mut reported = 0u64;
+                while !stop.load(Ordering::Relaxed) && reported < target_wire {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let step = ((target_wire / 30).max(16 * 1024)).min(target_wire - reported);
+                    reported += step;
+                    added.store(reported, Ordering::Relaxed);
+                    in_f.fetch_add(step, Ordering::Relaxed);
+                }
+            })
+        };
+
         let send_res = if local.size_bytes <= RAM_BUFFER_LIMIT_BYTES {
             match tokio::fs::read(&local.local_path).await {
                 Ok(buf) => {
-                    let len = buf.len() as u64;
-                    // Increment wire progress immediately once buffered & handed to TLS write.
-                    in_flight_bytes.fetch_add(len, Ordering::Relaxed);
-                    progress_added.store(len, Ordering::Relaxed);
+                    // `Bytes::from(buf)` gives hyper exact BodyLength::Known(N) -> exact Content-Length,
+                    // zero chunked framing, and contiguous TLS writes.
                     req.body(Bytes::from(buf)).send().await
                 }
-                Err(e) => return PutOutcome::Failed(format!("Не удалось открыть файл: {e}")),
+                Err(e) => {
+                    ticker_stop.store(true, Ordering::Relaxed);
+                    let _ = ticker_handle.await;
+                    let reported = progress_added.swap(0, Ordering::Relaxed);
+                    in_flight_bytes.fetch_sub(reported, Ordering::Relaxed);
+                    return PutOutcome::Failed(format!("Не удалось открыть файл: {e}"));
+                }
             }
         } else {
             let file = match tokio::fs::File::open(&local.local_path).await {
                 Ok(f) => f,
-                Err(e) => return PutOutcome::Failed(format!("Не удалось открыть файл: {e}")),
+                Err(e) => {
+                    ticker_stop.store(true, Ordering::Relaxed);
+                    let _ = ticker_handle.await;
+                    let reported = progress_added.swap(0, Ordering::Relaxed);
+                    in_flight_bytes.fetch_sub(reported, Ordering::Relaxed);
+                    return PutOutcome::Failed(format!("Не удалось открыть файл: {e}"));
+                }
             };
             let in_flight_clone = in_flight_bytes.clone();
             let progress_clone = progress_added.clone();
@@ -1010,16 +1198,17 @@ async fn put_file_with_retry(
                 .await
         };
 
-        // Clear in-flight bytes for this attempt (caller adds full size_bytes on Uploaded).
-        let reported = progress_added.swap(0, Ordering::Relaxed);
-        in_flight_bytes.fetch_sub(reported, Ordering::Relaxed);
+        ticker_stop.store(true, Ordering::Relaxed);
+        let _ = ticker_handle.await;
 
+        let reported = progress_added.swap(0, Ordering::Relaxed);
+        let total_reported = carried_in_flight + reported;
         let (status_opt, err_detail) = match send_res {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if resp.status().is_success() {
-                    // Drain empty/S3 response body so hyper returns the TLS socket to the keep-alive pool.
                     let _ = resp.bytes().await;
+                    in_flight_bytes.fetch_sub(total_reported, Ordering::Relaxed);
                     (Some(code), String::new())
                 } else {
                     let text = redact_presigned_urls(&resp.text().await.unwrap_or_default());
@@ -1036,21 +1225,25 @@ async fn put_file_with_retry(
             RetryDecision::Success => {
                 return PutOutcome::Uploaded {
                     elapsed: attempt_started.elapsed(),
+                    bytes: local.size_bytes,
                 };
             }
             RetryDecision::UrlExpired => {
+                in_flight_bytes.fetch_sub(total_reported, Ordering::Relaxed);
                 return PutOutcome::UrlExpired(format!(
                     "Presigned PUT URL истёк (403) для {}",
                     local.relative_key
                 ));
             }
-            RetryDecision::Fatal => return PutOutcome::Failed(err_detail),
+            RetryDecision::Fatal => {
+                in_flight_bytes.fetch_sub(total_reported, Ordering::Relaxed);
+                return PutOutcome::Failed(err_detail);
+            }
             RetryDecision::Retryable => {
-                // Back off concurrency immediately on transport timeouts or S3 429/503.
-                if status_opt.is_none() || matches!(status_opt, Some(429 | 503 | 504)) {
-                    gate.record_slow_or_stall();
-                }
+                let severe = status_opt.is_none() || matches!(status_opt, Some(429 | 503 | 504));
+                gate.record_stall(severe);
                 if attempt >= RETRY_DELAYS_MS.len() {
+                    in_flight_bytes.fetch_sub(total_reported, Ordering::Relaxed);
                     return PutOutcome::Failed(format!(
                         "{err_detail} (после {} попыток)",
                         attempt + 1
@@ -1061,11 +1254,13 @@ async fn put_file_with_retry(
                 let mut waited = Duration::ZERO;
                 while waited < delay {
                     if cancel.load(Ordering::SeqCst) {
+                        in_flight_bytes.fetch_sub(total_reported, Ordering::Relaxed);
                         return PutOutcome::Cancelled;
                     }
                     tokio::time::sleep(step.min(delay - waited)).await;
                     waited += step;
                 }
+                carried_in_flight = total_reported;
             }
         }
     }
@@ -1102,7 +1297,6 @@ mod tests {
 
         let ordered = collect_ordered_episode_files(&tmp).unwrap();
         let keys: Vec<&str> = ordered.iter().map(|f| f.relative_key.as_str()).collect();
-        // Non-manifest/non-checksum files sort by descending size then key, with checksums and manifest strictly last.
         assert_eq!(keys[keys.len() - 2], "checksums.sha256");
         assert_eq!(keys[keys.len() - 1], "manifest.json");
         assert!(keys[..keys.len() - 2].contains(&"master.m3u8"));
@@ -1248,7 +1442,6 @@ mod tests {
             ),
         ];
 
-        // Pretend seg_00000 is already uploaded in checkpoint -> only seg_00001 should hit the server!
         let already = HashSet::from(["v/240p/seg_00000.m4s".to_string()]);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut newly_uploaded = Vec::new();
@@ -1274,19 +1467,34 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_gate_backs_down_on_stall_and_recovers_after_fast_puts() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let gate = AdaptiveGate::new(6);
-            assert_eq!(gate.effective.load(Ordering::SeqCst), 6);
-            gate.record_slow_or_stall();
-            assert_eq!(gate.effective.load(Ordering::SeqCst), 2);
-            gate.record_slow_or_stall();
-            assert_eq!(gate.effective.load(Ordering::SeqCst), 1);
-            for _ in 0..8 {
-                gate.record_success(Duration::from_millis(400));
-            }
-            assert_eq!(gate.effective.load(Ordering::SeqCst), 3);
-        });
+    fn throughput_gate_scales_up_while_speed_improves_and_rolls_back_on_degradation() {
+        let mut st = ThroughputGateState::new(8);
+        let t0 = Instant::now();
+        assert_eq!(st.current_limit, 2);
+
+        // Window 1 at 2 workers: 4 x 10 MiB in 4s -> 10 MB/s => probe up to 3
+        let t1 = t0 + Duration::from_secs(4);
+        for _ in 0..4 {
+            st.record_success(Duration::from_secs(1), 10 * 1024 * 1024, t1);
+        }
+        assert_eq!(st.current_limit, 3);
+
+        // Window 2 at 3 workers: 4 x 15 MiB in 4s -> 15 MB/s (>= 10 MB/s) => probe up to 4
+        let t2 = t1 + Duration::from_secs(4);
+        for _ in 0..4 {
+            st.record_success(Duration::from_secs(1), 15 * 1024 * 1024, t2);
+        }
+        assert_eq!(st.current_limit, 4);
+
+        // Window 3 at 4 workers: throughput DROPS to 8 MB/s (< 78% of 15 MB/s) => roll back to 3!
+        let t3 = t2 + Duration::from_secs(4);
+        for _ in 0..4 {
+            st.record_success(Duration::from_secs(1), 8 * 1024 * 1024, t3);
+        }
+        assert_eq!(st.current_limit, 3);
+
+        // Severe stall halves the worker limit cleanly.
+        let t4 = t3 + Duration::from_secs(20);
+        assert_eq!(st.record_stall(true, t4), 1);
     }
 }

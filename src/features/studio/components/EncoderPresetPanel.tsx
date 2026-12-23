@@ -220,10 +220,10 @@ export function EncoderPresetPanel({ store }: { store: StudioStore }) {
               }
             >
               <option value={1}>1 поток (макс. стабильность)</option>
-              <option value={2}>2 потока (оптимально для buckets.ru)</option>
-              <option value={3}>3 потока</option>
-              <option value={4}>4 потока</option>
-              <option value={6}>6 потоков (быстрый S3)</option>
+              <option value={2}>2 потока (фиксированно)</option>
+              <option value={4}>Авто 2 → до 4 потоков</option>
+              <option value={8}>Авто 2 → до 8 потоков (рекомендуется)</option>
+              <option value={12}>Авто 2 → до 12 потоков</option>
             </select>
           </label>
 

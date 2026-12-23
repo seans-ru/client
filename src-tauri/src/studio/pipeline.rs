@@ -33,8 +33,8 @@ use super::subtitles::{
 };
 use super::uploader::{
     api_agent, collect_ordered_episode_files, commit_upload_session, fetch_existing_media_assets,
-    init_upload_session, presign_files_batched, upload_presigned_batch, verify_upload_session,
-    PresignRequestItem, UploadEpisodeSlot,
+    init_upload_session, presign_files_batched, upload_presigned_batch_with_stats,
+    verify_upload_session, PresignRequestItem, UploadEpisodeSlot,
 };
 
 pub const EVENT_JOB_PROGRESS: &str = "studio://job-progress";
@@ -190,7 +190,7 @@ fn default_one() -> u32 {
     1
 }
 fn default_upload_conc() -> u32 {
-    2
+    8
 }
 fn default_max_cached() -> usize {
     2
@@ -288,6 +288,8 @@ pub struct ActiveUploadProgress {
     pub uploaded_bytes: u64,
     pub total_bytes: u64,
     pub bytes_per_sec: f64,
+    #[serde(default)]
+    pub active_workers: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1860,7 +1862,7 @@ pub fn run_pipeline_job(
                     let file_name = manifest_for_commit.source.filename.clone();
                     let last_cp_flush = Arc::new(Mutex::new(Instant::now()));
                     let last_cp_flush_cb = last_cp_flush.clone();
-                    let summary = upload_presigned_batch(
+                    let summary = upload_presigned_batch_with_stats(
                         &agent_up,
                         &pairs,
                         &effective_already_uploaded,
@@ -1875,7 +1877,7 @@ pub fn run_pipeline_job(
                                 }
                             }
                         },
-                        |files_done, files_total, uploaded_bytes, total_bytes, bps| {
+                        &mut |files_done, files_total, uploaded_bytes, total_bytes, bps, active_workers| {
                             up_active.store(true, Ordering::SeqCst);
                             if let Ok(mut p) = up_prog.lock() {
                                 *p = Some(ActiveUploadProgress {
@@ -1886,6 +1888,7 @@ pub fn run_pipeline_job(
                                     uploaded_bytes,
                                     total_bytes,
                                     bytes_per_sec: bps,
+                                    active_workers,
                                 });
                             }
                             if let Ok(g) = cp_up.lock() {

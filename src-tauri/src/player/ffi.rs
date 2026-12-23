@@ -253,6 +253,18 @@ impl MpvApi {
 
     /// Load a concrete `libmpv-2.dll` path (local file only).
     pub fn load_from_path(dll: &Path) -> Result<Arc<MpvApi>, String> {
+        #[cfg(windows)]
+        if let Some(parent) = dll.parent() {
+            unsafe {
+                use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+                let wide: Vec<u16> = parent
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = SetDllDirectoryW(wide.as_ptr());
+            }
+        }
         let lib = unsafe { libloading::Library::new(dll) }.map_err(|e| {
             format!("{MISSING_DLL_ERROR} ({e})")
         })?;

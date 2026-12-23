@@ -458,6 +458,7 @@ export type ActiveUploadProgress = {
   uploaded_bytes: number;
   total_bytes: number;
   bytes_per_sec: number;
+  active_workers?: number;
 };
 
 export type JobProgressEvent = {

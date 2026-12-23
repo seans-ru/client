@@ -47,8 +47,10 @@ const URL_EXPIRED_COOLDOWN: Duration = Duration::from_secs(3);
 const HTTP_ERROR_FRESH_WINDOW: Duration = Duration::from_secs(5);
 
 /// Default lavf options (adds `seg_max_retry=3` for HLS resilience).
-const LAVF_DEMUXER_OPTS: &str =
-    "timeout=60000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,seg_max_retry=3";
+/// Note: `timeout` was removed because newer libmpv/FFmpeg builds reject it as an AVOption;
+/// socket timeouts are controlled by mpv's `network-timeout`.
+pub(crate) const LAVF_DEMUXER_OPTS: &str =
+    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,seg_max_retry=3";
 
 /// HLS and external track options passed from `player_open`.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -789,7 +791,13 @@ pub fn open(
         .filter(|u| !u.trim().is_empty())
         .collect();
 
-    let api = super::load_api_with_app(Some(&app))?;
+    let api = match super::load_api_with_app(Some(&app)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[player] load libmpv failed: {e}");
+            return Err(e);
+        }
+    };
     let host = HostWindow::create(parent_hwnd)?;
 
     let handle = unsafe { api.create()? };

@@ -9,11 +9,17 @@ use super::probe::{HdrKind, LadderRung};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoProfile {
+    #[serde(rename = "sdr", alias = "sdr")]
     Sdr,
+    #[serde(rename = "hdr_to_sdr", alias = "hdr_to_sdr")]
     HdrToSdr,
+    #[serde(rename = "anime_10bit", alias = "anime10_bit")]
     Anime10Bit,
+    #[serde(rename = "hevc", alias = "hevc")]
     Hevc,
+    #[serde(rename = "fast_preview", alias = "fast_preview")]
     FastPreview,
+    #[serde(rename = "single_1080p", alias = "single1080p")]
     Single1080p,
 }
 
@@ -979,5 +985,19 @@ mod tests {
         assert!(validate_cfr_rational("24,scale=9999").is_err());
         assert!(validate_cfr_rational("24/0").is_err());
         assert!(validate_cfr_rational("24:evil").is_err());
+    }
+
+    #[test]
+    fn deserializes_all_video_profile_variants_including_single_1080p_and_anime_10bit() {
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""sdr""#).unwrap(), VideoProfile::Sdr);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""hdr_to_sdr""#).unwrap(), VideoProfile::HdrToSdr);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""anime_10bit""#).unwrap(), VideoProfile::Anime10Bit);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""anime10_bit""#).unwrap(), VideoProfile::Anime10Bit);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""hevc""#).unwrap(), VideoProfile::Hevc);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""fast_preview""#).unwrap(), VideoProfile::FastPreview);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""single_1080p""#).unwrap(), VideoProfile::Single1080p);
+        assert_eq!(serde_json::from_str::<VideoProfile>(r#""single1080p""#).unwrap(), VideoProfile::Single1080p);
+        assert_eq!(serde_json::to_string(&VideoProfile::Single1080p).unwrap(), r#""single_1080p""#);
+        assert_eq!(serde_json::to_string(&VideoProfile::Anime10Bit).unwrap(), r#""anime_10bit""#);
     }
 }

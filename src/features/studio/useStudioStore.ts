@@ -66,7 +66,7 @@ const DEFAULT_CONFIG: EncoderPresetConfig = {
   pack_byterange: true,
   audio_bitrate_kbps: 160,
   encode_concurrency: 1,
-  upload_concurrency: 2,
+  upload_concurrency: 8,
   max_cached_episodes: 2,
   generate_scrub_atlas: true,
   scrub_interval_sec: 0,

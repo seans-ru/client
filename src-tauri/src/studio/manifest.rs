@@ -11,9 +11,9 @@ use super::ffmpeg_fetch::local_studio_state_dir;
 use super::probe::{format_frame_rate, HdrKind};
 
 /// Default maximum consolidated `.m4s` chunk size when packing HLS v7 with `#EXT-X-BYTERANGE`.
-/// Strictly below buckets.ru's 120 MiB single-part PUT ceiling while reducing 14 000+ tiny
-/// segment objects to ~50–150 chunks.
-pub const DEFAULT_PACKED_CHUNK_BYTES: u64 = 48 * 1024 * 1024;
+/// Strictly below buckets.ru's 120 MiB single-part PUT ceiling while keeping individual PUTs
+/// responsive (~15–25s each) and reducing 14 000+ tiny segment objects to ~100–180 chunks.
+pub const DEFAULT_PACKED_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestSource {

@@ -14,8 +14,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 /// Pinned winbuild archive — keep in sync with `scripts/fetch-mpv.ps1`.
-const RELEASE_URL: &str = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261006/mpv-dev-x86_64-20261006-git-6c092d978b.7z";
-const EXPECTED_SHA256: &str = "bc0e016bdf6573bada824873d4746ab58d9bfac0ddd59c046f160312f81f9548";
+const RELEASE_URL: &str = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z";
+const EXPECTED_SHA256: &str = "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5";
 
 /// Tauri event carrying `DownloadProgress` while the archive streams in.
 pub const DOWNLOAD_EVENT: &str = "player://libmpv-download";
@@ -40,9 +40,15 @@ pub fn is_present(dir: &Path) -> bool {
     dir.join("libmpv-2.dll").is_file()
 }
 
-/// Guarantee `libmpv-2.dll` exists in the local data dir, downloading it on
-/// first use. Returns the directory to hand to `MpvApi::load_from_dir`.
+/// Guarantee `libmpv-2.dll` exists locally (checking `%LOCALAPPDATA%`, next to
+/// the executable, `resources/mpv`, and dev `target/{debug,release}/mpv`
+/// first), downloading it into `%LOCALAPPDATA%` only if missing everywhere.
 pub fn ensure(app: &AppHandle) -> Result<PathBuf, String> {
+    // Fast path: libmpv-2.dll is already present locally (bundled / dev / prior run).
+    if let Some(existing) = super::ffi::locate_mpv_dir() {
+        return Ok(existing);
+    }
+
     let dir = local_mpv_dir().ok_or_else(|| "Не удалось определить LOCALAPPDATA".to_string())?;
     if is_present(&dir) {
         return Ok(dir);
@@ -52,6 +58,9 @@ pub fn ensure(app: &AppHandle) -> Result<PathBuf, String> {
         .lock()
         .map_err(|_| "Сбой внутренней блокировки загрузки".to_string())?;
     // Re-check after acquiring the lock: another caller may have finished.
+    if let Some(existing) = super::ffi::locate_mpv_dir() {
+        return Ok(existing);
+    }
     if is_present(&dir) {
         return Ok(dir);
     }
@@ -77,7 +86,12 @@ fn download_and_extract(app: &AppHandle, dest_dir: &Path, work: &Path) -> Result
 }
 
 fn download_to_file(app: &AppHandle, path: &Path) -> Result<(), String> {
-    let response = ureq::get(RELEASE_URL)
+    let agent = ureq::builder()
+        .timeout_connect(std::time::Duration::from_secs(20))
+        .timeout_read(std::time::Duration::from_secs(90))
+        .build();
+    let response = agent
+        .get(RELEASE_URL)
         .call()
         .map_err(|e| format!("Не удалось скачать libmpv: {e}"))?;
 
@@ -224,5 +238,26 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         assert!(!is_present(&tmp));
         fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn locates_and_initializes_real_local_libmpv_when_present() {
+        let Some(dir) = super::super::ffi::locate_mpv_dir() else {
+            return;
+        };
+        assert!(is_present(&dir));
+        let api = super::super::ffi::MpvApi::load_from_dir(&dir)
+            .expect("local libmpv-2.dll must load and resolve all symbols");
+        unsafe {
+            let handle = api.create().expect("mpv_create");
+            api.set_option_string(handle, "vo", "libmpv").unwrap();
+            api.set_option_string(handle, "hwdec", "auto-safe").unwrap();
+            api.set_option_string(handle, "keep-open", "yes").unwrap();
+            api.set_option_string(handle, "network-timeout", "60").unwrap();
+            api.set_option_string(handle, "demuxer-lavf-o", super::super::session::LAVF_DEMUXER_OPTS).unwrap();
+            api.set_option_string(handle, "hls-bitrate", "no").unwrap();
+            api.initialize(handle).expect("mpv_initialize with vo=libmpv must succeed");
+            api.terminate_destroy(handle);
+        }
     }
 }

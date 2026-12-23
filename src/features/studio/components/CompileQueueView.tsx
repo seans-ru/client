@@ -152,6 +152,7 @@ export function CompileQueueView({ store }: { store: StudioStore }) {
               <strong>S3 PUT: {upload.file_name}</strong>
               <Badge tone="accent">
                 {upload.files_done} / {upload.files_total} файлов · {formatBytes(upload.uploaded_bytes)} / {formatBytes(upload.total_bytes)} · {formatBytesSpeed(upload.bytes_per_sec)}
+                {upload.active_workers ? ` · ${upload.active_workers} пот.` : ""}
               </Badge>
             </div>
             <ProgressBar
