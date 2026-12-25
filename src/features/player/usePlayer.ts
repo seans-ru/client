@@ -6,15 +6,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  LIBMPV_DOWNLOAD_EVENT,
   openPlayerUrl,
+  playerAddAudio,
+  playerAddSubtitle,
   playerDestroy,
+  playerEnsureLibmpv,
   playerGetState,
   playerListTracks,
   playerPause,
   playerPlay,
+  playerReload,
   playerSeek,
   playerSetAudioTrack,
   playerSetFullscreen,
+  playerSetHlsBitrate,
   playerSetMute,
   playerSetSpeed,
   playerSetSubtitleTrack,
@@ -22,6 +28,7 @@ import {
   playerSyncSize,
   playerTogglePause,
 } from "./playerApi";
+import type { LibmpvDownloadProgress, OpenPlayerHlsOptions, ReloadPlayerOptions } from "./playerApi";
 import {
   DEFAULT_SNAPSHOT,
   normalizeSnapshot,
@@ -35,14 +42,31 @@ export type UsePlayerState = {
   error: string | null;
   /** Status copy for the waiting phase (file/segments not ready yet). */
   waitMessage: string | null;
-  /** Fetch + open a presigned URL (call after `fetchFileUrl`). */
+  /** Fetch + open a presigned URL or HLS master playlist. */
   start: (
     url: string,
     options?: {
       startAt?: number | null;
       externalAudioUrls?: string[];
+      externalSubUrls?: string[];
+      hlsBitrate?: string;
+      preferSubsOff?: boolean;
       maxSeekableSec?: number | null;
     },
+  ) => Promise<void>;
+  /** Seamless in-place reload (`loadfile replace`) preserving GL/FBO/FrameStream. */
+  reload: (url: string, options?: ReloadPlayerOptions) => Promise<void>;
+  /** Switch HLS bitrate cap (`"no"`, `"max"`, `"min"`, or bps). */
+  setHlsBitrate: (bitrate: string) => Promise<void>;
+  /** Attach an external subtitle track dynamically. */
+  addSubtitle: (
+    url: string,
+    options?: { title?: string; lang?: string; select?: boolean },
+  ) => Promise<void>;
+  /** Attach an external audio track dynamically. */
+  addAudio: (
+    url: string,
+    options?: { title?: string; lang?: string; select?: boolean },
   ) => Promise<void>;
   /** Force the error phase (API failure before `start`). */
   fail: (message: string) => void;
@@ -81,14 +105,51 @@ export function usePlayer(): UsePlayerState {
     url: string;
     startAt: number | null;
     externalAudioUrls?: string[];
+    externalSubUrls?: string[];
+    hlsBitrate?: string;
+    preferSubsOff?: boolean;
     maxSeekableSec?: number | null;
   } | null>(null);
+
+  // Surface first-use libmpv download progress inside the loading spinner.
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        unlisten = await listen<LibmpvDownloadProgress>(
+          LIBMPV_DOWNLOAD_EVENT,
+          (event) => {
+            if (cancelled) return;
+            const { downloaded, total } = event.payload;
+            if (total && total > 0) {
+              const pct = Math.min(100, Math.round((downloaded / total) * 100));
+              setWaitMessage(`Загрузка компонентов плеера… ${pct}%`);
+            } else {
+              const mb = (downloaded / (1024 * 1024)).toFixed(1);
+              setWaitMessage(`Загрузка компонентов плеера… ${mb} МБ`);
+            }
+          },
+        );
+      } catch {
+        // Outside Tauri (plain vite) — no download events.
+      }
+      if (cancelled) unlisten?.();
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const start = useCallback(async (
     url: string,
     options?: {
       startAt?: number | null;
       externalAudioUrls?: string[];
+      externalSubUrls?: string[];
+      hlsBitrate?: string;
+      preferSubsOff?: boolean;
       maxSeekableSec?: number | null;
     },
   ) => {
@@ -96,6 +157,9 @@ export function usePlayer(): UsePlayerState {
       url,
       startAt: options?.startAt ?? null,
       externalAudioUrls: options?.externalAudioUrls,
+      externalSubUrls: options?.externalSubUrls,
+      hlsBitrate: options?.hlsBitrate,
+      preferSubsOff: options?.preferSubsOff,
       maxSeekableSec: options?.maxSeekableSec,
     };
     setPhase("loading");
@@ -103,10 +167,24 @@ export function usePlayer(): UsePlayerState {
     setWaitMessage(null);
     setSnapshot(DEFAULT_SNAPSHOT);
     try {
+      // First use on a fresh install: fetch libmpv into LOCALAPPDATA.
+      await playerEnsureLibmpv();
+      setWaitMessage(null);
+      const hlsOptions: OpenPlayerHlsOptions | undefined =
+        options?.externalSubUrls !== undefined ||
+        options?.hlsBitrate !== undefined ||
+        options?.preferSubsOff !== undefined
+          ? {
+              hlsBitrate: options?.hlsBitrate,
+              externalSubUrls: options?.externalSubUrls,
+              preferSubsOff: options?.preferSubsOff,
+            }
+          : undefined;
       await openPlayerUrl(url, {
         startAt: options?.startAt ?? null,
         externalAudioUrls: options?.externalAudioUrls ?? [],
         maxSeekableSec: options?.maxSeekableSec ?? null,
+        hlsOptions,
       });
       // Re-fit the mpv child HWND now that the player surface is mounted.
       void playerSyncSize(null).catch(() => {});
@@ -131,6 +209,21 @@ export function usePlayer(): UsePlayerState {
       setError(message);
       setPhase("error");
     }
+  }, []);
+
+  const reload = useCallback(async (url: string, options?: ReloadPlayerOptions) => {
+    lastUrlRef.current = {
+      url,
+      startAt: options?.startAt ?? null,
+      externalAudioUrls: options?.externalAudioUrls,
+      externalSubUrls: options?.externalSubUrls,
+      hlsBitrate: options?.hlsBitrate ?? undefined,
+      preferSubsOff: options?.externalSubUrls?.length ? true : undefined,
+      maxSeekableSec: null,
+    };
+    await playerReload(url, options);
+    setError(null);
+    setPhase("ready");
   }, []);
 
   const retry = useCallback(() => {
@@ -188,6 +281,9 @@ export function usePlayer(): UsePlayerState {
       void start(last.url, {
         startAt: last.startAt,
         externalAudioUrls: last.externalAudioUrls,
+        externalSubUrls: last.externalSubUrls,
+        hlsBitrate: last.hlsBitrate,
+        preferSubsOff: last.preferSubsOff,
         maxSeekableSec: last.maxSeekableSec,
       });
     }
@@ -233,6 +329,26 @@ export function usePlayer(): UsePlayerState {
     (id: number | null) => wrap(() => playerSetSubtitleTrack(id)),
     [wrap],
   );
+  const setHlsBitrate = useCallback(
+    (bitrate: string) =>
+      wrap(async () => {
+        if (lastUrlRef.current) {
+          lastUrlRef.current.hlsBitrate = bitrate;
+        }
+        await playerSetHlsBitrate(bitrate);
+      }),
+    [wrap],
+  );
+  const addSubtitle = useCallback(
+    (url: string, options?: { title?: string; lang?: string; select?: boolean }) =>
+      wrap(() => playerAddSubtitle(url, options)),
+    [wrap],
+  );
+  const addAudio = useCallback(
+    (url: string, options?: { title?: string; lang?: string; select?: boolean }) =>
+      wrap(() => playerAddAudio(url, options)),
+    [wrap],
+  );
   const setFullscreen = useCallback(
     (enabled: boolean) => wrap(() => playerSetFullscreen(enabled)),
     [wrap],
@@ -263,6 +379,10 @@ export function usePlayer(): UsePlayerState {
     error,
     waitMessage,
     start,
+    reload,
+    setHlsBitrate,
+    addSubtitle,
+    addAudio,
     fail,
     wait,
     play,

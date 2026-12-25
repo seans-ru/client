@@ -20,7 +20,7 @@ import { chromeControl } from "./extensions/chromeControl";
 import { pipPresentation } from "./extensions/pipPresentation";
 import { EpisodePicker } from "./EpisodePicker";
 import { PanelIcon, PlayerControls } from "./PlayerControls";
-import { CanvasVideoRenderer, FrameStream } from "./frameSink";
+import { CanvasVideoRenderer, FrameStream, clampCanvasRenderSize } from "./frameSink";
 import { frameHub } from "./extensions/frameHub";
 import { PlayerSlot } from "./extensions/slots";
 import { playerFramesUrl } from "./playerApi";
@@ -40,8 +40,12 @@ import {
 } from "./progressiveHelpers";
 import type { PlaybackAudioOption } from "./usePlayback";
 import type { UsePlayerState } from "./usePlayer";
-import type { PlaybackEpisode } from "../../api/playback";
-import type { PlaybackSeasonGroup } from "../../api/playback";
+import type {
+  PlaybackEpisode,
+  PlaybackHlsVariant,
+  PlaybackSeasonGroup,
+  PlaybackSubtitleTrack,
+} from "../../api/playback";
 
 /** localStorage key: sidecar rail visibility (`"0"` = collapsed). */
 const SIDECAR_PREF_KEY = "seans.player.sidecar";
@@ -65,6 +69,14 @@ export type PlayerSurfaceProps = {
   audioOptions?: PlaybackAudioOption[];
   selectedAudioId?: string | null;
   onSelectAudio?: (trackId: string | number) => void;
+  /** Product subtitle tracks from `/playback`. */
+  subtitleTracks?: PlaybackSubtitleTrack[];
+  selectedSubtitleId?: string | null;
+  onSelectSubtitleTrack?: (track: PlaybackSubtitleTrack) => void;
+  /** HLS quality variants and selection. */
+  hlsVariants?: PlaybackHlsVariant[];
+  hlsBitrate?: string;
+  onSetHlsBitrate?: (bitrate: string) => void;
   /** Series catalog for the sidecar episode list. */
   seasonGroups?: PlaybackSeasonGroup[];
   currentFileId?: string | number | null;
@@ -88,6 +100,12 @@ export function PlayerSurface({
   audioOptions,
   selectedAudioId,
   onSelectAudio,
+  subtitleTracks,
+  selectedSubtitleId,
+  onSelectSubtitleTrack,
+  hlsVariants,
+  hlsBitrate,
+  onSetHlsBitrate,
   seasonGroups,
   currentFileId,
   onSelectEpisode,
@@ -186,20 +204,33 @@ export function PlayerSurface({
   // При временной передаче изображения PiP подписки расширений сохраняются.
   useEffect(() => () => frameHub.reset(), []);
 
-  // Size the offscreen render target to the DOM video area (physical px).
-  // The canvas fills the same box, so frames map 1:1 onto it.
+  // Size the offscreen render target to the DOM video area (physical px),
+  // capping DPR at 1.5 and uniformly clamping to 1920x1080 while pausing
+  // main-window sync whenever PiP owns the smaller FBO.
   useEffect(() => {
+    if (pipActive) return;
     const el = videoAreaRef.current;
+    const canvas = canvasRef.current;
     if (!el) return;
     const sync = () => {
+      if (pipPresentation.isActive()) return;
       const rect = el.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
-      const dpr = window.devicePixelRatio || 1;
+      const rawDpr = window.devicePixelRatio || 1;
+      const clamped = clampCanvasRenderSize(rect.width, rect.height, rawDpr, 2.0, 1920, 1080);
+      if (canvas) {
+        // Keep canvas backing dimensions 1:1 with the libmpv FBO so WebGL never
+        // introduces a redundant bilinear resample pass before compositing.
+        if (canvas.width !== clamped.width || canvas.height !== clamped.height) {
+          canvas.width = clamped.width;
+          canvas.height = clamped.height;
+        }
+      }
       void player.syncSize({
         x: 0,
         y: 0,
-        width: rect.width * dpr,
-        height: rect.height * dpr,
+        width: clamped.width,
+        height: clamped.height,
       });
     };
     sync();
@@ -213,7 +244,7 @@ export function PlayerSurface({
       observer.disconnect();
       window.removeEventListener("resize", sync);
     };
-  }, [player.syncSize, fullscreen, showSidecar]);
+  }, [player.syncSize, fullscreen, showSidecar, pipActive]);
 
   const togglePause = useCallback(() => {
     void player.togglePause();
@@ -458,6 +489,12 @@ export function PlayerSurface({
               onSelectPlaybackAudio={(trackId) => {
                 onSelectAudio?.(trackId);
               }}
+              subtitleTracks={subtitleTracks}
+              selectedSubtitleId={selectedSubtitleId}
+              onSelectPlaybackSubtitle={onSelectSubtitleTrack}
+              hlsVariants={hlsVariants}
+              hlsBitrate={hlsBitrate}
+              onSetHlsBitrate={onSetHlsBitrate}
               settingsOverlayEl={overlayEl}
               sidecarAvailable={sidecarAvailable}
               sidecarOpen={sidecarOpen}

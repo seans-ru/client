@@ -13,7 +13,7 @@
 # S3 target: public bucket s3://seans-update/updates/ (path-style API
 # https://s3.buckets.ru, region ru-1). Public reads go through the provider's
 # bucket domain; Caddy in D:\projects\tedeshi\seans proxies
-# https://seans.tedeshi.ru/updates/* -> that domain. The client fetches
+# https://seeans.ru/updates/* -> that domain. The client fetches
 # `.../updates/latest.json`.
 
 name: build-updates
@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPDATE_BASE_URL: https://seans.tedeshi.ru/updates
+  UPDATE_BASE_URL: https://seeans.ru/updates
   # Public updates bucket (not the media bucket `seans`). Not secrets.
   S3_ENDPOINT: https://s3.buckets.ru
   S3_BUCKET: seans-update

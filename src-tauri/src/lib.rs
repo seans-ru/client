@@ -5,6 +5,7 @@ mod commands;
 mod discord;
 mod player;
 mod progressive;
+mod studio;
 
 use tauri::{Emitter, Manager};
 
@@ -52,6 +53,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -81,6 +83,7 @@ pub fn run() {
             discord::discord_clear_activity,
             discord::discord_take_pending_join,
             player::player_open,
+            player::player_ensure_libmpv,
             player::player_play,
             player::player_pause,
             player::player_toggle_pause,
@@ -105,6 +108,21 @@ pub fn run() {
             player::player_get_property,
             player::player_set_property,
             player::player_command,
+            player::player_set_hls_bitrate,
+            player::player_add_subtitle,
+            player::player_add_audio,
+            player::player_reload,
+            studio::studio_check_environment,
+            studio::studio_ensure_ffmpeg,
+            studio::studio_pick_folder,
+            studio::studio_pick_files,
+            studio::studio_scan_source,
+            studio::studio_probe_batch,
+            studio::studio_probe_single,
+            studio::studio_check_existing,
+            studio::studio_start_job,
+            studio::studio_control_job,
+            studio::studio_list_resumable,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Seans")

@@ -6,6 +6,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { PlayerSnapshot, PlayerTrack } from "./playerTypes";
 
+export type OpenPlayerHlsOptions = {
+  /** `"no"` (ABR) | `"max"` | `"min"` | positive integer bps string. */
+  hlsBitrate?: string;
+  /** External subtitle URLs (`.ass`/`.ssa`/`.srt`/`.vtt`). */
+  externalSubUrls?: string[];
+  /** Set `sub-auto=no` so mpv waits for explicit subtitle selection. */
+  preferSubsOff?: boolean;
+};
+
 export type OpenPlayerOptions = {
   /** Resume position in seconds (M9 history hook). */
   startAt?: number | null;
@@ -15,26 +24,118 @@ export type OpenPlayerOptions = {
   externalAudioUrls?: string[];
   /** Progressive seek ceiling in seconds; `null` = unrestricted VOD. */
   maxSeekableSec?: number | null;
+  /** HLS bitrate cap and external subtitle options. */
+  hlsOptions?: OpenPlayerHlsOptions;
+};
+
+export type ReloadPlayerOptions = {
+  /** Resume position in seconds for seamless token-refresh reload. */
+  startAt?: number | null;
+  /** External audio files for non-embedded tracks. */
+  externalAudioUrls?: string[];
+  /** External subtitle files for non-embedded tracks. */
+  externalSubUrls?: string[];
+  /** HLS bitrate selection to preserve across reload. */
+  hlsBitrate?: string | null;
+  /** Preserve pause state across reload. */
+  pause?: boolean;
 };
 
 /**
- * Start playback of a presigned media URL (or progressive local source) in
- * the embedded libmpv surface.
- * (Not the navigation hook — see `openPlayer(fileId, { startAt })` in
- * `playerNav` for route entry with a resume position.)
+ * Start playback of a presigned media URL, HLS master playlist, or progressive
+ * local source in the embedded libmpv surface.
  */
 export async function openPlayerUrl(
   url: string,
   options: OpenPlayerOptions = {},
 ): Promise<void> {
+  const hls = options.hlsOptions;
+  const hasHls = Boolean(
+    hls &&
+      (hls.hlsBitrate !== undefined ||
+        (hls.externalSubUrls && hls.externalSubUrls.length > 0) ||
+        hls.preferSubsOff !== undefined),
+  );
   await invoke("player_open", {
     url,
     startAt: options.startAt ?? null,
     hwndHint: options.hwndHint ?? null,
     externalAudioUrls: options.externalAudioUrls ?? [],
     maxSeekableSec: options.maxSeekableSec ?? null,
+    hlsOptions: hasHls
+      ? {
+          hlsBitrate: hls?.hlsBitrate ?? null,
+          externalSubUrls: hls?.externalSubUrls ?? [],
+          preferSubsOff: hls?.preferSubsOff ?? null,
+        }
+      : null,
   });
 }
+
+/**
+ * Seamless in-place reload (`loadfile replace` at `startAt`) without destroying
+ * the mpv handle, GL context, FBO, or loopback frame stream.
+ */
+export async function playerReload(
+  url: string,
+  options: ReloadPlayerOptions = {},
+): Promise<void> {
+  await invoke("player_reload", {
+    url,
+    startAt: options.startAt ?? null,
+    externalAudioUrls: options.externalAudioUrls ?? [],
+    externalSubUrls: options.externalSubUrls ?? [],
+    hlsBitrate: options.hlsBitrate ?? null,
+    pause: options.pause ?? false,
+  });
+}
+
+/** Set HLS bitrate selection (`"no"`, `"max"`, `"min"`, or positive bps). */
+export async function playerSetHlsBitrate(bitrate: string): Promise<void> {
+  await invoke("player_set_hls_bitrate", { bitrate });
+}
+
+/** Dynamically attach an external subtitle track (`.ass`/`.ssa`/`.srt`/`.vtt`). */
+export async function playerAddSubtitle(
+  url: string,
+  options: { title?: string; lang?: string; select?: boolean } = {},
+): Promise<void> {
+  await invoke("player_add_subtitle", {
+    url,
+    title: options.title ?? null,
+    lang: options.lang ?? null,
+    select: options.select ?? true,
+  });
+}
+
+/** Dynamically attach an external audio track (`.ac3`/`.m4a`/`.aac`). */
+export async function playerAddAudio(
+  url: string,
+  options: { title?: string; lang?: string; select?: boolean } = {},
+): Promise<void> {
+  await invoke("player_add_audio", {
+    url,
+    title: options.title ?? null,
+    lang: options.lang ?? null,
+    select: options.select ?? false,
+  });
+}
+
+/**
+ * Ensure libmpv-2.dll is available (downloads to LOCALAPPDATA on first use).
+ * Emits `player://libmpv-download` progress events while fetching.
+ */
+export async function playerEnsureLibmpv(): Promise<void> {
+  await invoke("player_ensure_libmpv");
+}
+
+/** Payload of `player://libmpv-download` while the DLL archive streams in. */
+export type LibmpvDownloadProgress = {
+  downloaded: number;
+  total: number | null;
+};
+
+export const LIBMPV_DOWNLOAD_EVENT = "player://libmpv-download";
 
 export async function playerPlay(): Promise<void> {
   await invoke("player_play");

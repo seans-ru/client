@@ -28,14 +28,18 @@ export {
 export type { PlayerPhase, PlayerSnapshot, PlayerTrack } from "./playerTypes";
 export {
   openPlayerUrl,
+  playerAddAudio,
+  playerAddSubtitle,
   playerDestroy,
   playerGetState,
   playerListTracks,
   playerPause,
   playerPlay,
+  playerReload,
   playerSeek,
   playerSetAudioTrack,
   playerSetFullscreen,
+  playerSetHlsBitrate,
   playerSetMute,
   playerSetSpeed,
   playerSetSubtitleTrack,
@@ -44,15 +48,27 @@ export {
   playerToggleFullscreen,
   playerTogglePause,
 } from "./playerApi";
-export type { OpenPlayerOptions } from "./playerApi";
+export type {
+  OpenPlayerHlsOptions,
+  OpenPlayerOptions,
+  ReloadPlayerOptions,
+} from "./playerApi";
 export {
+  consumePlayerContext,
   consumeStartAt,
   openPlayer,
+  openPlayerTarget,
+  PLAYER_CTX_KEY,
   PLAYER_START_AT_KEY,
 } from "./playerNav";
-export type { OpenPlayerNavOptions } from "./playerNav";
+export type {
+  OpenPlayerNavOptions,
+  OpenPlayerTargetInput,
+  PlayerNavContext,
+} from "./playerNav";
 export { usePlayer } from "./usePlayer";
 export type { UsePlayerState } from "./usePlayer";
+export { useHlsUrlRefresh, HlsRefreshController, MAX_HLS_REFRESH_ATTEMPTS } from "./useHlsUrlRefresh";
 export { usePlayback, PLAYBACK_POLL_MS } from "./usePlayback";
 export type { UsePlaybackState, PlaybackAudioOption } from "./usePlayback";
 export {
@@ -76,12 +92,19 @@ export type {
 } from "./progressiveHelpers";
 export {
   formatPlaybackAudioLabel,
+  migrateAudioPreference,
+  normalizeIso639Lang,
+  resolveMpvAudioTrackId,
+  resolveMpvSubtitleTrackId,
   resolvePreferredAudioTrack,
+  selectExternalSubUrls,
 } from "./audioTrackHelpers";
 export {
+  findCurrentEpisode,
   formatEpisodeCode,
   formatEpisodePickerLabel,
   isEpisodePlayable,
+  nextPlayableEpisodeForTarget,
 } from "./episodeHelpers";
 export {
   playerSetMaxSeekable,
@@ -123,10 +146,7 @@ export type {
   Unsubscribe,
 } from "./extensions/types";
 export { PLAYER_EXTENSIONS } from "./extensions/examples";
-export {
-  findLibraryFileForEpisode,
-  useMediaLookup,
-} from "./useMediaLookup";
+export { useMediaLookup, resolveRouteTarget } from "./useMediaLookup";
 export { usePlayerOpener } from "./usePlayerOpener";
 export { useProgressiveGuard } from "./useProgressiveGuard";
 export { useGuardedTransport } from "./useGuardedTransport";

@@ -21,7 +21,7 @@ declare global {
 }
 
 /** Site origin that hosts the login page. */
-export const AUTH_SITE_URL = "https://seans.tedeshi.ru";
+export const AUTH_SITE_URL = "https://seeans.ru";
 
 /** Primary redirect URI (custom scheme). */
 export const DEFAULT_REDIRECT_URI = "seans://auth/callback";
@@ -38,7 +38,7 @@ export function createOAuthState(): string {
 }
 
 /**
- * Authorize URL: https://seans.tedeshi.ru/auth?redirect_uri=…&state=…
+ * Authorize URL: https://seeans.ru/auth?redirect_uri=…&state=…
  * `redirect_uri` is percent-encoded (seans:// → seans%3A%2F%2F…).
  */
 export function buildAuthorizeUrl(state: string, redirectUri: string): string {
