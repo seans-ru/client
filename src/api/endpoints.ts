@@ -28,9 +28,13 @@ import { normalizePlayback } from "./playback";
 import type { PlaybackResponse } from "./playback";
 import { request } from "./client";
 import {
+  normalizeCatalogList,
+  normalizeCatalogResolve,
   normalizeFileUrl,
   normalizeHistory,
   normalizeHistoryList,
+  normalizeHlsRefreshToken,
+  normalizeLibraryAdd,
   normalizeLibraryList,
   normalizeMediaDetail,
   normalizeReview,
@@ -43,12 +47,17 @@ import {
   normalizeTorrentReleaseList,
   normalizeUser,
   toNumber,
+  type HlsRefreshTokenResponse,
 } from "./parsing";
 import type {
   ApiId,
+  CatalogItem,
+  CatalogResolveResult,
+  CatalogScope,
   FileUrlResponse,
   HistoryListItem,
   HistoryResponse,
+  LibraryAddResponse,
   LibraryItem,
   MediaDetail,
   MediaSearchResult,
@@ -128,6 +137,90 @@ export async function fetchChart(
         limit: clamped,
       },
       signal: options.signal,
+    }),
+  );
+}
+
+/**
+ * GET /api/catalog?scope=public|my_library|all — Common Catalog & personal
+ * library shelf with HLS readiness, quality, preview badges, and `in_library`.
+ */
+export async function fetchCatalog(
+  options: {
+    scope?: CatalogScope;
+    q?: string;
+    kpType?: string | null;
+    sort?: string;
+    limit?: number;
+    offset?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<CatalogItem[]> {
+  const query: Record<string, string | number> = {
+    scope: options.scope ?? "public",
+  };
+  const q = options.q?.trim();
+  if (q) query.q = q;
+  // Backend `GET /api/catalog` accepts `kp_type` only as `"movie" | "tv"` (422 otherwise).
+  // Client-side-only filters like `"anime"` are filtered in `filterCatalogItems`.
+  const rawKpType = options.kpType?.trim().toLowerCase();
+  if (rawKpType && rawKpType !== "all") {
+    if (rawKpType === "film" || rawKpType === "movie") query.kp_type = "movie";
+    else if (rawKpType === "series" || rawKpType === "tv") query.kp_type = "tv";
+  }
+  if (options.sort) query.sort = options.sort;
+  const limit = toNumber(options.limit);
+  if (limit !== null) query.limit = Math.min(100, Math.max(1, Math.trunc(limit)));
+  const offset = toNumber(options.offset);
+  if (offset !== null && offset >= 0) query.offset = Math.trunc(offset);
+  return normalizeCatalogList(
+    await request<unknown>("/api/catalog", {
+      query,
+      signal: options.signal,
+    }),
+  );
+}
+
+/**
+ * POST /api/library/{media_item_id} — idempotently add a public catalog title
+ * to the caller's library without copying files or using personal S3 quota.
+ */
+export async function addToLibrary(
+  mediaItemId: ApiId,
+  signal?: AbortSignal,
+): Promise<LibraryAddResponse> {
+  const id = encodeURIComponent(String(mediaItemId));
+  return normalizeLibraryAdd(
+    await request<unknown>(`/api/library/${id}`, {
+      method: "POST",
+      signal,
+    }),
+  );
+}
+
+/**
+ * GET /api/catalog/resolve?episode_id=&asset_id=&task_file_id= — resolve a
+ * player route id to `{media_id, episode_id, asset_id, season, episode}`
+ * without requiring `GET /api/library`.
+ */
+export async function resolveCatalogPlaybackTarget(
+  params: {
+    episodeId?: string | null;
+    assetId?: string | null;
+    taskFileId?: string | number | null;
+  },
+  signal?: AbortSignal,
+): Promise<CatalogResolveResult> {
+  const query: Record<string, string | number> = {};
+  if (params.episodeId) query.episode_id = params.episodeId;
+  if (params.assetId) query.asset_id = params.assetId;
+  if (params.taskFileId !== undefined && params.taskFileId !== null && String(params.taskFileId) !== "") {
+    query.task_file_id = String(params.taskFileId);
+  }
+  return normalizeCatalogResolve(
+    await request<unknown>("/api/catalog/resolve", {
+      query,
+      signal,
     }),
   );
 }
@@ -275,6 +368,8 @@ export async function cancelTask(
 export async function fetchPlayback(
   mediaId: string | number,
   options: {
+    episodeId?: string | null;
+    assetId?: string | null;
     season?: number | null;
     episode?: number | null;
     signal?: AbortSignal;
@@ -282,6 +377,12 @@ export async function fetchPlayback(
 ): Promise<PlaybackResponse> {
   const id = encodeURIComponent(String(mediaId));
   const query: Record<string, string | number> = {};
+  if (options.episodeId) {
+    query.episode_id = options.episodeId;
+  }
+  if (options.assetId) {
+    query.asset_id = options.assetId;
+  }
   if (options.season != null && Number.isFinite(options.season)) {
     query.season = Math.trunc(options.season);
   }
@@ -290,6 +391,41 @@ export async function fetchPlayback(
   }
   return normalizePlayback(
     await request<unknown>(`/api/media/${id}/playback`, {
+      query: Object.keys(query).length > 0 ? query : undefined,
+      signal: options.signal,
+    }),
+  );
+}
+
+/**
+ * POST /api/media/{id}/hls/refresh-token?asset=&episode_id=&season=&episode= —
+ * issue a fresh 4h `?st=` stream token when mpv reports HTTP 401/403.
+ * Backend (`app/routers/hls.py`) reads `asset`, `episode_id`, `season`, `episode`
+ * as query parameters (not a JSON body).
+ */
+export async function refreshHlsToken(
+  mediaId: string | number,
+  options: {
+    assetId?: string | null;
+    episodeId?: string | null;
+    season?: number | null;
+    episode?: number | null;
+    signal?: AbortSignal;
+  } = {},
+): Promise<HlsRefreshTokenResponse> {
+  const id = encodeURIComponent(String(mediaId));
+  const query: Record<string, string | number> = {};
+  if (options.assetId) query.asset = options.assetId;
+  if (options.episodeId) query.episode_id = options.episodeId;
+  if (options.season != null && Number.isFinite(options.season)) {
+    query.season = Math.trunc(options.season);
+  }
+  if (options.episode != null && Number.isFinite(options.episode)) {
+    query.episode = Math.trunc(options.episode);
+  }
+  return normalizeHlsRefreshToken(
+    await request<unknown>(`/api/media/${id}/hls/refresh-token`, {
+      method: "POST",
       query: Object.keys(query).length > 0 ? query : undefined,
       signal: options.signal,
     }),
@@ -349,27 +485,45 @@ export async function fetchLibrary(
 
 /** Payload for PUT /api/history (camelCase call shape; sent as snake_case). */
 export type HistoryWritePayload = {
-  taskFileId: ApiId;
+  episodeId?: string | null;
+  sourceId?: string | null;
+  mediaId?: ApiId | null;
+  taskFileId?: ApiId | null;
   positionSec: number;
   durationSec: number;
 };
 
 /**
- * PUT /api/history — upsert watch progress for a library file.
- * The server derives `completed` from the position/duration pair.
+ * PUT /api/history — upsert watch progress for an episode (`episode_id`) or
+ * legacy library file (`task_file_id`). The server derives `completed`.
  */
 export async function putHistory(
   payload: HistoryWritePayload,
   signal?: AbortSignal,
 ): Promise<HistoryResponse> {
+  const body: Record<string, unknown> = {
+    position_sec: payload.positionSec,
+    duration_sec: payload.durationSec,
+  };
+  // Backend validator (`HistoryUpsertRequest`) requires EXACTLY ONE of
+  // `episode_id` or `task_file_id` (sending both returns HTTP 422).
+  if (payload.episodeId) {
+    body.episode_id = payload.episodeId;
+  } else if (
+    payload.taskFileId !== undefined &&
+    payload.taskFileId !== null &&
+    payload.taskFileId !== ""
+  ) {
+    body.task_file_id = payload.taskFileId;
+  }
+  if (payload.sourceId) body.source_id = payload.sourceId;
+  if (payload.mediaId !== undefined && payload.mediaId !== null && payload.mediaId !== "") {
+    body.media_id = payload.mediaId;
+  }
   return normalizeHistory(
     await request<unknown>("/api/history", {
       method: "PUT",
-      body: {
-        task_file_id: payload.taskFileId,
-        position_sec: payload.positionSec,
-        duration_sec: payload.durationSec,
-      },
+      body,
       signal,
     }),
   );
@@ -394,19 +548,44 @@ export async function fetchHistory(
   );
 }
 
+export type CreateRoomTarget =
+  | ApiId
+  | {
+      episodeId?: string | null;
+      taskFileId?: ApiId | null;
+      sourceId?: string | null;
+    };
+
 /**
- * POST /api/rooms — create a watch-party room for a ready library file.
- * `task_file_id` is the library file id. Rooms WS UI is M10; callers can
- * already navigate to `#/room/{code}` with the returned code.
+ * POST /api/rooms — create a watch-party room for a ready episode (`episode_id`)
+ * or legacy library file (`task_file_id`).
  */
 export async function createRoom(
-  taskFileId: ApiId,
+  target: CreateRoomTarget,
   signal?: AbortSignal,
 ): Promise<RoomCreateResponse> {
+  const body: Record<string, unknown> = {};
+  if (typeof target === "object" && target !== null) {
+    // Backend validator (`CreateRoomRequest`) requires EXACTLY ONE of
+    // `episode_id` or `task_file_id` (sending both returns HTTP 422).
+    if (target.episodeId) {
+      body.episode_id = target.episodeId;
+    } else if (
+      target.taskFileId !== undefined &&
+      target.taskFileId !== null &&
+      target.taskFileId !== ""
+    ) {
+      body.task_file_id = target.taskFileId;
+    } else if (target.sourceId) {
+      body.source_id = target.sourceId;
+    }
+  } else {
+    body.task_file_id = target;
+  }
   return normalizeRoomCreate(
     await request<unknown>("/api/rooms", {
       method: "POST",
-      body: { task_file_id: taskFileId },
+      body,
       signal,
     }),
   );

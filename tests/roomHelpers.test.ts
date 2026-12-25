@@ -117,9 +117,9 @@ describe("buildRoomWsUrl", () => {
     const url = buildRoomWsUrl({
       code: "ABCD2345",
       token: "jwt-token",
-      wsUrl: "wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345",
+      wsUrl: "wss://api.seeans.ru/ws/rooms/ABCD2345",
     });
-    expect(url).toContain("wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345");
+    expect(url).toContain("wss://api.seeans.ru/ws/rooms/ABCD2345");
     expect(url).toContain("token=jwt-token");
   });
 
@@ -127,9 +127,9 @@ describe("buildRoomWsUrl", () => {
     const url = buildRoomWsUrl({
       code: "ABCD2345",
       token: "t",
-      apiBaseUrl: "https://api.seans.tedeshi.ru",
+      apiBaseUrl: "https://api.seeans.ru",
     });
-    expect(url.startsWith("wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345")).toBe(
+    expect(url.startsWith("wss://api.seeans.ru/ws/rooms/ABCD2345")).toBe(
       true,
     );
     expect(url).toContain("token=t");
@@ -148,7 +148,7 @@ describe("buildRoomWsUrl", () => {
     const url = buildRoomWsUrl({
       code: "ABCD2345",
       token: "new",
-      wsUrl: "wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345?token=old",
+      wsUrl: "wss://api.seeans.ru/ws/rooms/ABCD2345?token=old",
     });
     expect(url).toContain("token=new");
     expect(url).not.toContain("token=old");
@@ -158,9 +158,9 @@ describe("buildRoomWsUrl", () => {
     const url = buildRoomWsUrl({
       code: "ABCD2345",
       token: null,
-      wsUrl: "wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345",
+      wsUrl: "wss://api.seeans.ru/ws/rooms/ABCD2345",
     });
-    expect(url).toBe("wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345");
+    expect(url).toBe("wss://api.seeans.ru/ws/rooms/ABCD2345");
   });
 
   it("resolves a relative server ws_url against the API WS origin", () => {
@@ -169,9 +169,9 @@ describe("buildRoomWsUrl", () => {
       code: "ABCD2345",
       token: "t",
       wsUrl: "/ws/rooms/ABCD2345",
-      apiBaseUrl: "https://api.seans.tedeshi.ru",
+      apiBaseUrl: "https://api.seeans.ru",
     });
-    expect(url.startsWith("wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345")).toBe(
+    expect(url.startsWith("wss://api.seeans.ru/ws/rooms/ABCD2345")).toBe(
       true,
     );
     expect(url).toContain("token=t");
@@ -182,9 +182,9 @@ describe("buildRoomWsUrl", () => {
       code: "ABCD2345",
       token: null,
       wsUrl: "",
-      apiBaseUrl: "https://api.seans.tedeshi.ru",
+      apiBaseUrl: "https://api.seeans.ru",
     });
-    expect(url).toBe("wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345");
+    expect(url).toBe("wss://api.seeans.ru/ws/rooms/ABCD2345");
   });
 
   it("resolveRoomWsUrl maps absolute http(s) to ws(s)", () => {

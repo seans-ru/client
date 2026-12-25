@@ -6,7 +6,16 @@
 
 use tauri::AppHandle;
 
-use super::session::{self, PlayerSnapshot, TrackInfo};
+use super::session::{self, OpenPlayerHlsOptions, PlayerSnapshot, TrackInfo};
+
+/// Ensure libmpv is present in `%LOCALAPPDATA%`, downloading it on first use.
+/// Safe to call repeatedly — returns immediately once the DLL is in place.
+#[tauri::command]
+pub async fn player_ensure_libmpv(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || super::mpv_fetch::ensure(&app).map(|_| ()))
+        .await
+        .map_err(|e| format!("Сбой задачи загрузки libmpv: {e}"))?
+}
 
 /// Start playback of `url` in the embedded libmpv surface.
 ///
@@ -16,23 +25,35 @@ use super::session::{self, PlayerSnapshot, TrackInfo};
 /// * `external_audio_urls` — extra audio files (non-embedded tracks, ac3/m4a).
 /// * `max_seekable_sec` — progressive ceiling; seeks are clamped to this.
 #[tauri::command]
-pub fn player_open(
+pub async fn player_open(
     app: AppHandle,
     url: String,
     start_at: Option<f64>,
     hwnd_hint: Option<i64>,
     external_audio_urls: Option<Vec<String>>,
     max_seekable_sec: Option<f64>,
+    hls_options: Option<OpenPlayerHlsOptions>,
 ) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err(super::ffi::OPEN_FAILED_ERROR.to_string());
     }
-    let parent = match hwnd_hint {
-        Some(h) if h != 0 => h as isize,
-        _ => session::main_window_hwnd(&app)?,
-    };
-    session::set_max_seekable_sec(max_seekable_sec);
-    session::open(app, url, parent, start_at, external_audio_urls.unwrap_or_default())
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = match hwnd_hint {
+            Some(h) if h != 0 => h as isize,
+            _ => session::main_window_hwnd(&app)?,
+        };
+        session::set_max_seekable_sec(max_seekable_sec);
+        session::open(
+            app,
+            url,
+            parent,
+            start_at,
+            external_audio_urls.unwrap_or_default(),
+            hls_options.unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Сбой задачи открытия плеера: {e}"))?
 }
 
 #[tauri::command]
@@ -184,4 +205,53 @@ pub fn player_set_property(
 #[tauri::command]
 pub fn player_command(args: Vec<String>) -> Result<Option<String>, String> {
     session::bridge_command(&args)
+}
+
+/// Set HLS bitrate selection (`"no"`, `"min"`, `"max"`, or positive integer bps).
+#[tauri::command]
+pub fn player_set_hls_bitrate(bitrate: String) -> Result<(), String> {
+    session::set_hls_bitrate(bitrate)
+}
+
+/// Dynamically attach an external subtitle track (`.ass`/`.ssa`/`.srt`/`.vtt`).
+#[tauri::command]
+pub fn player_add_subtitle(
+    url: String,
+    title: Option<String>,
+    lang: Option<String>,
+    select: Option<bool>,
+) -> Result<(), String> {
+    session::add_subtitle(url, title, lang, select)
+}
+
+/// Dynamically attach an external audio track (`.ac3`/`.m4a`/`.aac`).
+#[tauri::command]
+pub fn player_add_audio(
+    url: String,
+    title: Option<String>,
+    lang: Option<String>,
+    select: Option<bool>,
+) -> Result<(), String> {
+    session::add_audio(url, title, lang, select)
+}
+
+/// Seamless in-place reload (`loadfile replace` at `start_at`) without
+/// destroying the mpv handle, GL context, FBO, or loopback frame stream.
+#[tauri::command]
+pub fn player_reload(
+    url: String,
+    start_at: Option<f64>,
+    external_audio_urls: Option<Vec<String>>,
+    external_sub_urls: Option<Vec<String>>,
+    hls_bitrate: Option<String>,
+    pause: Option<bool>,
+) -> Result<(), String> {
+    session::reload(
+        url,
+        start_at,
+        external_audio_urls.unwrap_or_default(),
+        external_sub_urls.unwrap_or_default(),
+        hls_bitrate,
+        pause,
+    )
 }

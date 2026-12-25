@@ -1,14 +1,15 @@
 //! Frame stream: offscreen mpv pixels → the page canvas (loopback HTTP).
 //!
-//! The render thread publishes RGBA frames into a latest-wins hub; a tiny
-//! HTTP server on `127.0.0.1` streams them to the frontend as a raw binary
-//! body (`Connection: close`, no Content-Length — Chromium's fetch delivers
-//! the body until EOF through a `ReadableStream`).
+//! The render thread publishes zero-copy `Arc<FramePacket>` RGBA frames into a
+//! latest-wins hub; a tiny HTTP server on `127.0.0.1` streams them to the
+//! frontend as a raw binary body (`Connection: close`, no Content-Length —
+//! Chromium's fetch delivers the body until EOF through a `ReadableStream`).
 //!
 //! Wire format per frame (little-endian):
-//!   `u32 width | u32 height | f64 pts_seconds | u32 pixel_bytes | RGBA…`
+//!   `u32 width | u32 height | f64 pts_seconds | u32 pixel_bytes | u32 reserved | RGBA…`
 //! Pixels are bottom-up rows (GL order) — the page shader flips Y.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,23 +17,33 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// One rendered video frame.
+/// Write timeout for loopback TCP frame clients so a stalled WebView cannot
+/// pin an old frame indefinitely or starve the server thread.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum recycled RGBA buffers kept in the hub pool.
+const BUFFER_POOL_CAP: usize = 3;
+
+/// One rendered video frame, shared zero-copy between render thread and
+/// loopback TCP clients.
 pub struct FramePacket {
     pub width: u32,
     pub height: u32,
     pub pts: f64,
     /// RGBA8, bottom-up rows, `width * height * 4` bytes.
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 struct HubState {
-    latest: Option<(u64, FramePacket)>,
+    latest: Option<(u64, Arc<FramePacket>)>,
     seq: u64,
 }
 
-/// Latest-wins frame slot: slow clients always get the newest frame.
+/// Latest-wins frame slot: slow clients always get the newest frame without
+/// cloning pixel buffers.
 pub struct FrameHub {
     state: Mutex<HubState>,
+    pool: Mutex<VecDeque<Vec<u8>>>,
     cv: Condvar,
 }
 
@@ -43,29 +54,69 @@ impl FrameHub {
                 latest: None,
                 seq: 0,
             }),
+            pool: Mutex::new(VecDeque::with_capacity(BUFFER_POOL_CAP)),
             cv: Condvar::new(),
         })
     }
 
-    pub fn publish(&self, packet: FramePacket) {
-        if let Ok(mut state) = self.state.lock() {
+    /// Acquire a reusable `Vec<u8>` buffer of length `len` (zero allocation once
+    /// the steady-state pool warms up).
+    pub fn acquire_buffer(&self, len: usize) -> Vec<u8> {
+        if let Ok(mut pool) = self.pool.lock() {
+            if let Some(mut buf) = pool.pop_front() {
+                if buf.capacity() >= len {
+                    buf.resize(len, 0);
+                    return buf;
+                }
+            }
+        }
+        vec![0u8; len]
+    }
+
+    fn recycle_packet(&self, packet: Arc<FramePacket>) {
+        if let Ok(p) = Arc::try_unwrap(packet) {
+            if let Ok(buf) = Arc::try_unwrap(p.pixels) {
+                if let Ok(mut pool) = self.pool.lock() {
+                    if pool.len() < BUFFER_POOL_CAP {
+                        pool.push_back(buf);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Publish a frame zero-copy; replaces the previous frame and recycles its
+    /// pixel buffer once all readers release it.
+    pub fn publish(&self, packet: Arc<FramePacket>) {
+        let replaced = if let Ok(mut state) = self.state.lock() {
             state.seq += 1;
-            state.latest = Some((state.seq, packet));
+            let seq = state.seq;
+            let prev = state.latest.replace((seq, packet));
             self.cv.notify_all();
+            prev
+        } else {
+            None
+        };
+        if let Some((_, old)) = replaced {
+            self.recycle_packet(old);
         }
     }
 
     /// Block until a frame newer than `after_seq` exists (or timeout), then
-    /// clone it. Non-destructive — every subscriber sees every frame.
-    pub fn wait_next(&self, after_seq: u64, timeout: Duration) -> Option<(u64, FramePacket)> {
+    /// return a zero-copy `Arc<FramePacket>` handle.
+    pub fn wait_next(
+        &self,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> Option<(u64, Arc<FramePacket>)> {
         let mut state = match self.state.lock() {
             Ok(s) => s,
             Err(_) => return None,
         };
         loop {
-            if let Some((seq, _)) = &state.latest {
+            if let Some((seq, packet)) = &state.latest {
                 if *seq > after_seq {
-                    return Some(clone_packet(&state));
+                    return Some((*seq, Arc::clone(packet)));
                 }
             }
             let (guard, result) = self
@@ -75,34 +126,21 @@ impl FrameHub {
             state = guard;
             if result.timed_out() {
                 return match &state.latest {
-                    Some((seq, _)) if *seq > after_seq => Some(clone_packet(&state)),
+                    Some((seq, packet)) if *seq > after_seq => {
+                        Some((*seq, Arc::clone(packet)))
+                    }
                     _ => None,
                 };
             }
         }
     }
 
-    /// Non-destructive read of the newest frame.
-    pub fn peek(&self) -> Option<(u64, FramePacket)> {
+    /// Non-destructive zero-copy read of the newest frame.
+    pub fn peek(&self) -> Option<(u64, Arc<FramePacket>)> {
         let state = self.state.lock().ok()?;
-        if state.latest.is_none() {
-            return None;
-        }
-        Some(clone_packet(&state))
+        let (seq, packet) = state.latest.as_ref()?;
+        Some((*seq, Arc::clone(packet)))
     }
-}
-
-fn clone_packet(state: &HubState) -> (u64, FramePacket) {
-    let (seq, packet) = state.latest.as_ref().expect("caller checked");
-    (
-        *seq,
-        FramePacket {
-            width: packet.width,
-            height: packet.height,
-            pts: packet.pts,
-            pixels: packet.pixels.clone(),
-        },
-    )
 }
 
 /* ------------------------------------------------------------- the server */
@@ -193,6 +231,7 @@ fn handle_connection(
     hub: Arc<FrameHub>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     // Read the request head (we only care about the path).
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
@@ -265,4 +304,53 @@ fn write_frame(stream: &mut TcpStream, packet: &FramePacket) -> std::io::Result<
     stream.write_all(&header)?;
     stream.write_all(&packet.pixels)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_shares_zero_copy_arc_packets() {
+        let hub = FrameHub::new();
+        let pkt = Arc::new(FramePacket {
+            width: 4,
+            height: 2,
+            pts: 1.25,
+            pixels: Arc::new(vec![128; 32]),
+        });
+        hub.publish(Arc::clone(&pkt));
+
+        let (seq1, peeked) = hub.peek().expect("peeked");
+        let (seq2, waited) = hub.wait_next(0, Duration::from_millis(10)).expect("waited");
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 1);
+        assert!(Arc::ptr_eq(&pkt, &peeked));
+        assert!(Arc::ptr_eq(&pkt, &waited));
+    }
+
+    #[test]
+    fn hub_recycles_replaced_buffer_when_unshared() {
+        let hub = FrameHub::new();
+        let buf = hub.acquire_buffer(64);
+        assert_eq!(buf.len(), 64);
+        let pkt1 = Arc::new(FramePacket {
+            width: 4,
+            height: 4,
+            pts: 0.0,
+            pixels: Arc::new(buf),
+        });
+        hub.publish(pkt1);
+        let pkt2 = Arc::new(FramePacket {
+            width: 4,
+            height: 4,
+            pts: 0.1,
+            pixels: Arc::new(vec![255; 64]),
+        });
+        // Publishing pkt2 drops pkt1 (refcount 1) and moves its Vec<u8> into the pool.
+        hub.publish(pkt2);
+        let recycled = hub.acquire_buffer(64);
+        assert_eq!(recycled.len(), 64);
+        assert_eq!(recycled.capacity(), 64);
+    }
 }

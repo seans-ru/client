@@ -30,6 +30,7 @@ pub const MPV_FORMAT_NODE_MAP: c_int = 8;
 /* ------------------------------------------------------------------- events */
 
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_TRACKS_CHANGED: c_int = 9;
@@ -59,8 +60,6 @@ pub const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 
 /// `mpv_render_context_update` bit: a new video frame should be rendered.
-// #TODO: check this bit in the render loop instead of rendering every tick.
-#[allow(dead_code)]
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
@@ -127,6 +126,14 @@ pub struct MpvEventEndFile {
 }
 
 #[repr(C)]
+pub struct MpvEventLogMessage {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
+
+#[repr(C)]
 pub union MpvNodeData {
     pub string: *mut c_char,
     pub flag: c_int,
@@ -155,6 +162,12 @@ type FnCreate = unsafe extern "C" fn() -> *mut MpvHandle;
 type FnInitialize = unsafe extern "C" fn(*mut MpvHandle) -> c_int;
 type FnTerminateDestroy = unsafe extern "C" fn(*mut MpvHandle);
 type FnErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnSetOption = unsafe extern "C" fn(
+    *mut MpvHandle,
+    *const c_char,
+    c_int,
+    *mut c_void,
+) -> c_int;
 type FnSetOptionString =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
 type FnSetPropertyString =
@@ -163,6 +176,8 @@ type FnSetProperty =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnGetProperty =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+type FnRequestLogMessages =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> c_int;
 type FnCommandRet = unsafe extern "C" fn(
     *mut MpvHandle,
     *const *const c_char,
@@ -196,10 +211,12 @@ pub struct MpvApi {
     initialize: FnInitialize,
     terminate_destroy: FnTerminateDestroy,
     error_string: FnErrorString,
+    set_option: FnSetOption,
     set_option_string: FnSetOptionString,
     set_property_string: FnSetPropertyString,
     set_property: FnSetProperty,
     get_property: FnGetProperty,
+    request_log_messages: FnRequestLogMessages,
     command_ret: FnCommandRet,
     observe_property: FnObserveProperty,
     wait_event: FnWaitEvent,
@@ -236,6 +253,18 @@ impl MpvApi {
 
     /// Load a concrete `libmpv-2.dll` path (local file only).
     pub fn load_from_path(dll: &Path) -> Result<Arc<MpvApi>, String> {
+        #[cfg(windows)]
+        if let Some(parent) = dll.parent() {
+            unsafe {
+                use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+                let wide: Vec<u16> = parent
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = SetDllDirectoryW(wide.as_ptr());
+            }
+        }
         let lib = unsafe { libloading::Library::new(dll) }.map_err(|e| {
             format!("{MISSING_DLL_ERROR} ({e})")
         })?;
@@ -245,10 +274,12 @@ impl MpvApi {
             initialize: resolve(&lib, b"mpv_initialize\0")?,
             terminate_destroy: resolve(&lib, b"mpv_terminate_destroy\0")?,
             error_string: resolve(&lib, b"mpv_error_string\0")?,
+            set_option: resolve(&lib, b"mpv_set_option\0")?,
             set_option_string: resolve(&lib, b"mpv_set_option_string\0")?,
             set_property_string: resolve(&lib, b"mpv_set_property_string\0")?,
             set_property: resolve(&lib, b"mpv_set_property\0")?,
             get_property: resolve(&lib, b"mpv_get_property\0")?,
+            request_log_messages: resolve(&lib, b"mpv_request_log_messages\0")?,
             command_ret: resolve(&lib, b"mpv_command_ret\0")?,
             observe_property: resolve(&lib, b"mpv_observe_property\0")?,
             wait_event: resolve(&lib, b"mpv_wait_event\0")?,
@@ -310,6 +341,121 @@ impl MpvApi {
         let code = (self.set_option_string)(handle, n.as_ptr(), v.as_ptr());
         if code < 0 {
             return Err(format!("set_option {name}: {}", self.error_text(code)));
+        }
+        Ok(())
+    }
+
+    /// Set a string-list option (`audio-files`, `sub-files`) as an
+    /// `MPV_FORMAT_NODE_ARRAY` via `mpv_set_option` so `:` characters inside
+    /// `https://` URLs are never split by mpv's list parser.
+    pub unsafe fn set_option_stringlist(
+        &self,
+        handle: *mut MpvHandle,
+        name: &str,
+        values: &[String],
+    ) -> Result<(), String> {
+        let n = CString::new(name).map_err(|e| e.to_string())?;
+        let c_values: Result<Vec<CString>, String> = values
+            .iter()
+            .map(|s| CString::new(s.as_str()).map_err(|e| e.to_string()))
+            .collect();
+        let c_values = c_values?;
+        let mut nodes: Vec<MpvNode> = c_values
+            .iter()
+            .map(|c| MpvNode {
+                data: MpvNodeData {
+                    string: c.as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            })
+            .collect();
+        let mut list = MpvNodeList {
+            num: nodes.len() as c_int,
+            values: nodes.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut node = MpvNode {
+            data: MpvNodeData {
+                list: &mut list as *mut MpvNodeList,
+            },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        let code = (self.set_option)(
+            handle,
+            n.as_ptr(),
+            MPV_FORMAT_NODE,
+            &mut node as *mut MpvNode as *mut c_void,
+        );
+        // Keep string buffers alive past the FFI call.
+        drop(nodes);
+        drop(c_values);
+        if code < 0 {
+            return Err(format!("set_option {name}: {}", self.error_text(code)));
+        }
+        Ok(())
+    }
+
+    /// Update a string-list runtime property (`audio-files`, `sub-files`) as an
+    /// `MPV_FORMAT_NODE_ARRAY` via `mpv_set_property`.
+    pub unsafe fn set_property_stringlist(
+        &self,
+        handle: *mut MpvHandle,
+        name: &str,
+        values: &[String],
+    ) -> Result<(), String> {
+        let n = CString::new(name).map_err(|e| e.to_string())?;
+        let c_values: Result<Vec<CString>, String> = values
+            .iter()
+            .map(|s| CString::new(s.as_str()).map_err(|e| e.to_string()))
+            .collect();
+        let c_values = c_values?;
+        let mut nodes: Vec<MpvNode> = c_values
+            .iter()
+            .map(|c| MpvNode {
+                data: MpvNodeData {
+                    string: c.as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            })
+            .collect();
+        let mut list = MpvNodeList {
+            num: nodes.len() as c_int,
+            values: nodes.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut node = MpvNode {
+            data: MpvNodeData {
+                list: &mut list as *mut MpvNodeList,
+            },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        let code = (self.set_property)(
+            handle,
+            n.as_ptr(),
+            MPV_FORMAT_NODE,
+            &mut node as *mut MpvNode as *mut c_void,
+        );
+        drop(nodes);
+        drop(c_values);
+        if code < 0 {
+            return Err(format!("set_property {name}: {}", self.error_text(code)));
+        }
+        Ok(())
+    }
+
+    /// Subscribe to mpv log messages (`"warn"`, `"info"`, `"v"`, `"debug"`).
+    pub unsafe fn request_log_messages(
+        &self,
+        handle: *mut MpvHandle,
+        min_level: &str,
+    ) -> Result<(), String> {
+        let level = CString::new(min_level).map_err(|e| e.to_string())?;
+        let code = (self.request_log_messages)(handle, level.as_ptr());
+        if code < 0 {
+            return Err(format!(
+                "mpv_request_log_messages({min_level}): {}",
+                self.error_text(code)
+            ));
         }
         Ok(())
     }
@@ -598,9 +744,16 @@ impl MpvApi {
     }
 }
 
-/// Find the directory that holds `libmpv-2.dll` (bundled next to `seans.exe`).
+/// Find the directory that holds `libmpv-2.dll`.
+///
+/// Order: `%LOCALAPPDATA%\ru.tedeshi.seans\mpv` (runtime-fetched, the normal
+/// install path), then legacy/dev locations next to the exe and in the repo.
 pub fn locate_mpv_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(local) = super::mpv_fetch::local_mpv_dir() {
+        candidates.push(local);
+    }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

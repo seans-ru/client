@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseDeepLink } from "../src/lib/deepLink";
 import {
+  canAccessAdminRoute,
   isFullBleedRoute,
   matchMediaRoute,
   matchPlayerRoute,
@@ -125,6 +126,7 @@ describe("ROUTES builders", () => {
     expect(ROUTES.history).toBe("#/history");
     expect(ROUTES.settings).toBe("#/settings");
     expect(ROUTES.account).toBe("#/account");
+    expect(ROUTES.admin).toBe("#/admin");
   });
 });
 
@@ -163,5 +165,19 @@ describe("resolveLegacyRoute", () => {
     expect(resolveLegacyRoute(ROUTES.media(9))).toBeNull();
     expect(resolveLegacyRoute(ROUTES.player(3))).toBeNull();
     expect(resolveLegacyRoute(ROUTES.room("ABCD2345"))).toBeNull();
+  });
+});
+
+describe("canAccessAdminRoute", () => {
+  it("allows #/admin only when user.is_admin is true", () => {
+    expect(canAccessAdminRoute(ROUTES.admin, true)).toBe(true);
+    expect(canAccessAdminRoute(ROUTES.admin, false)).toBe(false);
+    expect(canAccessAdminRoute(ROUTES.admin, undefined)).toBe(false);
+  });
+
+  it("allows normal routes regardless of admin status", () => {
+    expect(canAccessAdminRoute(ROUTES.home, false)).toBe(true);
+    expect(canAccessAdminRoute(ROUTES.library, undefined)).toBe(true);
+    expect(canAccessAdminRoute(ROUTES.settings, false)).toBe(true);
   });
 });

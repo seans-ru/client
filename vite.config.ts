@@ -26,6 +26,7 @@ export default defineConfig({
     "import.meta.env.VITE_APP_COMMIT": JSON.stringify(readAppCommit()),
   },
   server: {
+    host: "127.0.0.1",
     port: 1420,
     strictPort: true,
     watch: {
@@ -34,7 +35,7 @@ export default defineConfig({
     // Plain `npm run dev` (no Tauri): same-origin proxy avoids API CORS.
     proxy: {
       "/api": {
-        target: "https://api.seans.tedeshi.ru",
+        target: "https://api.seeans.ru",
         changeOrigin: true,
       },
     },

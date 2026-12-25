@@ -2,9 +2,9 @@ import { useSyncExternalStore } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { playerFramesUrl } from "../playerApi";
+import { playerFramesUrl, playerSyncSize } from "../playerApi";
 import type { PlayerExtension } from "./types";
-import { PIP_COMMAND, PIP_ERROR, PIP_INIT, PIP_LABEL, PIP_LAYOUT, PIP_REQUEST, PIP_STATE, pipState } from "./pipProtocol";
+import { PIP_COMMAND, PIP_ERROR, PIP_INIT, PIP_LABEL, PIP_LAYOUT, PIP_REQUEST, PIP_STATE, PIP_SYNC_SIZE, pipState, type PipSyncSize } from "./pipProtocol";
 import { parsePipFrameLayout, PIP_MIN_WIDTH, PIP_MIN_HEIGHT } from "./pipVideoLayout";
 import { pipPresentation } from "./pipPresentation";
 
@@ -68,6 +68,12 @@ export const pipMiniPlayer: PlayerExtension = {
             if (active && pip && requestGeneration === generation) pipPresentation.setActive(true);
           }
         } catch (error) { fail(error); }
+      }, { target: { kind: "WebviewWindow", label: "main" } }).then(keep),
+      listen<PipSyncSize>(PIP_SYNC_SIZE, async ({ payload }) => {
+        if (!active || !pip || !status.open || !pipPresentation.isActive()) return;
+        if (!payload || !Number.isFinite(payload.width) || !Number.isFinite(payload.height)) return;
+        if (payload.width < 2 || payload.height < 2) return;
+        await playerSyncSize({ x: 0, y: 0, width: payload.width, height: payload.height }).catch(() => {});
       }, { target: { kind: "WebviewWindow", label: "main" } }).then(keep),
       listen<unknown>(PIP_COMMAND, async ({ payload }) => {
         if (!active || !pip) return;

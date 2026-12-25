@@ -8,6 +8,7 @@ import {
   fetchLibrary,
   fetchMedia,
   fetchMediaReviews,
+  resolveCatalogPlaybackTarget,
 } from "../../api/endpoints";
 import type { ApiId, MediaDetail, ReviewResponse } from "../../api/types";
 import { useAuth } from "../auth";
@@ -40,12 +41,28 @@ const EMPTY_STATE: TheIntroDbState = {
 };
 
 /**
- * Find the library file → media id + season/episode for a task file id.
- * Returns null when the file is unknown (feature stays off).
+ * Resolve `{mediaId, season, episode}` via `/api/catalog/resolve` first
+ * (zero `/api/library` calls for HLS catalog titles), falling back to
+ * `/api/library` only for legacy task file ids.
  */
 async function resolveFileContext(
   fileId: string,
 ): Promise<{ mediaId: ApiId; season: number | null; episode: number | null } | null> {
+  try {
+    const resolved = await resolveCatalogPlaybackTarget({
+      episodeId: fileId.includes("-") ? fileId : null,
+      taskFileId: fileId.includes("-") ? null : fileId,
+    });
+    if (resolved.media_id != null) {
+      return {
+        mediaId: resolved.media_id,
+        season: resolved.season,
+        episode: resolved.episode,
+      };
+    }
+  } catch {
+    // Fall back to legacy library below.
+  }
   const items = await fetchLibrary();
   for (const item of items) {
     for (const file of item.files) {
@@ -67,17 +84,30 @@ function toOptInt(value: number | null | undefined): number | null {
     : null;
 }
 
+export type UseTheIntroDbOptions = {
+  /** Direct media id from `usePlayback` / `useMediaLookup` (skips `/api/library`). */
+  mediaId?: ApiId | null;
+  season?: number | null;
+  episode?: number | null;
+};
+
 /**
- * Load TheIntroDB segments for the media behind `fileId`.
+ * Load TheIntroDB segments for the playing media item.
  * Empty segments = feature off (null tmdb_id, fetch error, unknown file).
  */
-export function useTheIntroDb(fileId: string): TheIntroDbState {
+export function useTheIntroDb(
+  fileId: string,
+  options?: UseTheIntroDbOptions,
+): TheIntroDbState {
   const { user } = useAuth();
   const userId = user?.id ?? null;
+  const directMediaId = options?.mediaId ?? null;
+  const directSeason = options?.season ?? null;
+  const directEpisode = options?.episode ?? null;
   const [state, setState] = useState<TheIntroDbState>(EMPTY_STATE);
 
   useEffect(() => {
-    if (!fileId) {
+    if (directMediaId == null && !fileId) {
       setState(EMPTY_STATE);
       return;
     }
@@ -85,7 +115,14 @@ export function useTheIntroDb(fileId: string): TheIntroDbState {
 
     void (async () => {
       try {
-        const fileCtx = await resolveFileContext(fileId);
+        const fileCtx =
+          directMediaId != null
+            ? {
+                mediaId: directMediaId,
+                season: directSeason,
+                episode: directEpisode,
+              }
+            : await resolveFileContext(fileId);
         if (cancelled) return;
         if (!fileCtx) {
           setState({ segments: emptyBundle(), context: null, ready: true });
@@ -138,7 +175,7 @@ export function useTheIntroDb(fileId: string): TheIntroDbState {
         setState({ segments, context, ready: true });
       } catch (cause) {
         if (cancelled) return;
-        console.debug("[theintrodb] disabled", fileId, cause);
+        console.debug("[theintrodb] disabled", directMediaId ?? fileId, cause);
         setState({ segments: emptyBundle(), context: null, ready: true });
       }
     })();
@@ -146,7 +183,7 @@ export function useTheIntroDb(fileId: string): TheIntroDbState {
     return () => {
       cancelled = true;
     };
-  }, [fileId, userId]);
+  }, [fileId, directMediaId, directSeason, directEpisode, userId]);
 
   return state;
 }

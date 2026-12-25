@@ -10,15 +10,15 @@ repository. Re-verify every item before a public release build.
 | # | Constraint | How satisfied | Where |
 |---|------------|---------------|-------|
 | 1 | **No packers** (UPX, Themida, VMProtect, …) | Release profile is plain MSVC codegen + LTO + `strip`; no packer step exists in any build script. | `src-tauri/Cargo.toml` `[profile.release]`, `scripts/*.ps1`, `scripts/*.mjs` |
-| 2 | **No runtime DLL / code / script download on first launch** | `libmpv-2.dll` and its deps are fetched at **build time only** by `scripts/fetch-mpv.ps1`, stored under `src-tauri/resources/mpv/`, and packaged via `bundle.resources`. Nothing is downloaded or `LoadLibrary`'d from the network at runtime. | `scripts/fetch-mpv.ps1`, `src-tauri/tauri.conf.json` → `bundle.resources`, `src-tauri/src/player/ffi.rs` |
-| 3 | **libmpv loaded only from bundled resources** | Player resolves `libmpv-2.dll` from the app resource dir next to the executable (`mpv/` subfolder produced by `bundle.resources`). No `%TEMP%` path, no search-path hijack. | `src-tauri/src/player/`, `src-tauri/resources/mpv/README.md` |
+| 2 | **Runtime DLL fetch is pinned and verified** | `libmpv-2.dll` is fetched on first playback into `%LOCALAPPDATA%\ru.tedeshi.seans\mpv\` from a pinned shinchiro URL, SHA256-checked before install. Not bundled in the installer (keeps updates ~7 MB). `scripts/fetch-mpv.ps1` remains for dev builds. | `src-tauri/src/player/mpv_fetch.rs`, `scripts/fetch-mpv.ps1` |
+| 3 | **libmpv loaded only from LOCALAPPDATA or dev paths** | Player resolves `libmpv-2.dll` from `%LOCALAPPDATA%\ru.tedeshi.seans\mpv` first, then legacy `exe_dir/mpv` and repo `src-tauri/resources/mpv` (dev). No search-path hijack. | `src-tauri/src/player/ffi.rs`, `src-tauri/src/player/mpv_fetch.rs` |
 | 4 | **Clean VersionInfo** | `tauri-build` embeds PE VersionInfo from `tauri.conf.json`: `CompanyName=bundle.publisher`, `ProductName`, `FileVersion`/`ProductVersion=version`, `LegalCopyright=bundle.copyright`. Do not post-process or blank these fields. | `src-tauri/tauri.conf.json` `bundle.publisher` / `bundle.copyright` / `version`, `src-tauri/build.rs` |
 | 5 | **Never write / execute code from `%TEMP%`** | Application code never drops, unpacks, or `LoadLibrary`s payloads from temp. All native code is either linked into `seans.exe` or bundled as a resource. The updater (see note below) hands a signed installer package to the Windows installer — it does not `LoadLibrary` temp DLLs into the process. | `src-tauri/src/player/`, `src/features/updater/`, `docs/av-checklist.md` (updater note) |
 | 6 | **No process injection** | No `CreateRemoteThread`, `WriteProcessMemory` on foreign processes, `SetWindowsHookEx` global hooks, or APC injection anywhere. The player renders into a **child window of our own process** (`--wid`), which is in-process composition, not injection. | `src-tauri/src/player/host.rs`, `src-tauri/src/player/session.rs` |
 | 7 | **PE stays Authenticode-signable** | Plain PE (no packer/protector, no overlay obfuscation). `seans.exe` and the NSIS/MSI installers can be signed later with `signtool` without rebuilding. Out of scope for v1: purchasing the certificate. | this checklist, `docs/compose/spec/v1-client.md` (out of scope) |
 | 8 | **Updater does not bypass the OS installer** | `tauri-plugin-updater` downloads the release package from the configured HTTPS endpoint and applies it via the same NSIS/MSI installer the user originally installed with. Updates are not hot-patched into the running EXE and no third-party binary is executed outside the installer chain. | `src-tauri/tauri.conf.json` `plugins.updater`, `src/features/updater/` |
 | 9 | **No obfuscation / anti-debug tricks** | TypeScript is compiled normally (Vite/esbuild minify is standard bundling, not a packer). Rust is LTO-optimized but not obfuscated. No anti-debug, no time bombs, no self-delete. | `vite.config.ts`, `src-tauri/Cargo.toml` |
-| 10 | **HTTPS-only update endpoint** | `plugins.updater.endpoints` is `https://seans.tedeshi.ru/...` (TLS). No plaintext update channels. | `src-tauri/tauri.conf.json` |
+| 10 | **HTTPS-only update endpoint** | `plugins.updater.endpoints` is `https://seeans.ru/...` (TLS). No plaintext update channels. | `src-tauri/tauri.conf.json` |
 | 11 | **Protocol handlers are own-app launchers only** | Two HKCU `Software\Classes` URL protocols, both standard launchers (no service, no hijacking of foreign schemes): `seans` (deep links, registered by `tauri-plugin-deep-link`) and `discord-{APP_ID}` (Discord Join cold-start, a clone of discord-rpc's `Discord_Register` — command is our own exe with `"%1"`). Written on every startup, HKCU only. | `src-tauri/src/discord.rs` `register_discord_launcher`, `src-tauri/src/lib.rs` |
 
 ### Updater note (temp directory and installers)
@@ -92,7 +92,7 @@ before each public release. Fill in the result column.
 | 3 | Copy the built `seans-<version>-x64-setup.exe` (NSIS) into the VM (shared folder / ISO — not a browser download, to isolate SmartScreen) | File present | |
 | 4 | `Get-FileHash seans-*.exe -Algorithm SHA256` and record the hash | Hash recorded for the release notes | |
 | 5 | Run the installer as a normal user | NSIS installs to `%LOCALAPPDATA%\Programs\Seans` (or per-user default); no Defender alert | |
-| 6 | First launch | App opens; login screen; **no** outbound fetch of DLLs (check firewall/procmon if paranoid: only `api.seans.tedeshi.ru` + `seans.tedeshi.ru`/update endpoint) | |
+| 6 | First launch | App opens; login screen; **no** outbound fetch of DLLs (check firewall/procmon if paranoid: only `api.seeans.ru` + `seeans.ru`/update endpoint) | |
 | 7 | Sign in, play a short MKV (HEVC + ASS) and a MP4 (H.264 + AAC) | Playback works; libmpv loaded from install dir `mpv\libmpv-2.dll` (verify in Process Explorer modules) | |
 | 8 | `Get-MpThreatDetection` after the session | No detections | |
 | 9 | Settings → «Проверить обновления» with the endpoint 404 (dev) or a staged update (release) | Dev: silent "no update"/error copy; Release: banner «Доступно обновление», background download, «Перезапустить сейчас» applies and relaunches into the new version | |
@@ -110,7 +110,7 @@ before each public release. Fill in the result column.
    the release key (private half: `keys/tauri-updater.key` locally / the
    `TAURI_SIGNING_PRIVATE_KEY` CI secret — never committed).
 4. Publish the update JSON + artifacts to `updates/` on S3 so
-   `https://seans.tedeshi.ru/updates/latest.json` resolves (done by
+   `https://seeans.ru/updates/latest.json` resolves (done by
    `.github/workflows/build-updates.yml` on every push to main).
 5. Re-run the Defender smoke table above on the signed binaries.
 

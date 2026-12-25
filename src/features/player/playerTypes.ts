@@ -35,10 +35,26 @@ export type PlayerSnapshot = {
   idle: boolean;
   file_loaded: boolean;
   url: string;
+  /** Active HLS bitrate selection (`"no"` for ABR, `"max"`, `"min"`, or bps). */
+  hls_bitrate: string;
+  /** Demuxer cache buffer length in seconds. */
+  demuxer_cache_duration: number;
+  /** Most recent HTTP 401/403 status observed from mpv/ffmpeg log messages. */
+  last_http_status: number | null;
+  /** True when a stream/S3 URL expired and requires token refresh + reload. */
+  url_expired: boolean;
 };
 
 /** Tauri event name carrying `PlayerSnapshot` payloads. */
 export const PLAYER_STATE_EVENT = "player://state";
+
+/** Tauri event name emitted when libmpv detects HTTP 401/403 on HLS/S3 URLs. */
+export const PLAYER_URL_EXPIRED_EVENT = "player://url-expired";
+
+export type PlayerUrlExpiredPayload = {
+  position: number;
+  reason: string;
+};
 
 export const DEFAULT_SNAPSHOT: PlayerSnapshot = {
   position: 0,
@@ -58,6 +74,10 @@ export const DEFAULT_SNAPSHOT: PlayerSnapshot = {
   idle: true,
   file_loaded: false,
   url: "",
+  hls_bitrate: "max",
+  demuxer_cache_duration: 0,
+  last_http_status: null,
+  url_expired: false,
 };
 
 /** Normalize a possibly partial event payload into a full snapshot. */
@@ -98,6 +118,20 @@ export function normalizeSnapshot(raw: unknown): PlayerSnapshot {
     file_loaded:
       typeof r.file_loaded === "boolean" ? r.file_loaded : DEFAULT_SNAPSHOT.file_loaded,
     url: typeof r.url === "string" ? r.url : DEFAULT_SNAPSHOT.url,
+    hls_bitrate:
+      typeof r.hls_bitrate === "string" && r.hls_bitrate.trim().length > 0
+        ? r.hls_bitrate
+        : DEFAULT_SNAPSHOT.hls_bitrate,
+    demuxer_cache_duration: num(
+      r.demuxer_cache_duration,
+      DEFAULT_SNAPSHOT.demuxer_cache_duration,
+    ),
+    last_http_status:
+      typeof r.last_http_status === "number" && Number.isFinite(r.last_http_status)
+        ? r.last_http_status
+        : null,
+    url_expired:
+      typeof r.url_expired === "boolean" ? r.url_expired : DEFAULT_SNAPSHOT.url_expired,
   };
 }
 

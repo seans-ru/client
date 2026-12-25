@@ -14,6 +14,7 @@ type NavItem = { href: string; label: string };
 
 export const NAV_ITEMS: readonly NavItem[] = [
   { href: ROUTES.home, label: "Главная" },
+  { href: ROUTES.catalog, label: "Каталог" },
   { href: ROUTES.library, label: "Библиотека" },
   { href: ROUTES.settings, label: "Настройки" },
 ];
@@ -48,11 +49,17 @@ function NavFooter() {
 }
 
 function SideNav({ route }: { route: string }) {
+  const { user } = useAuth();
+  const items: readonly NavItem[] =
+    user?.is_admin === true
+      ? [...NAV_ITEMS, { href: ROUTES.admin, label: "Студия" }]
+      : NAV_ITEMS;
+
   return (
     <nav className="app-nav" aria-label="Основная навигация">
       <div className="nav-brand">Seans</div>
       <ul className="nav-items">
-        {NAV_ITEMS.map((item) => {
+        {items.map((item) => {
           const selected =
             item.href === ROUTES.home
               ? route === ROUTES.home

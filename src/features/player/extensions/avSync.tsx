@@ -96,7 +96,7 @@ export type AvSyncSettings = {
   /** Media id the current shift is bound to (`null` before the first open). */
   getFileKey(): string | null;
   /** Load per-file shift (or the global default) for a reopened file. */
-  openFile(key: string): AvDelays;
+  openFile(key: string, legacyKeys?: readonly string[]): AvDelays;
   adjustAudio(deltaMs: number): void;
   adjustSub(deltaMs: number): void;
   /** Reset both shifts to 0 (per-file, when a file is open). */
@@ -147,12 +147,24 @@ export function createAvSyncSettings(storage: ExtensionStorage): AvSyncSettings 
     getDefaultAudioMs: () => defaults.audioMs,
     getDefaultSubMs: () => defaults.subMs,
     getFileKey: () => fileKey,
-    openFile(key) {
+    openFile(key, legacyKeys) {
       // Re-read the shared map so adjustments from any other instance of
       // this settings (e.g. across a remount) are visible.
       files = parseFileDelays(storage.get(FILES_KEY, null));
       fileKey = key;
-      const saved = files[key];
+      let saved = files[key];
+      if (!saved && legacyKeys) {
+        for (const legacy of legacyKeys) {
+          if (!legacy || legacy === key) continue;
+          if (files[legacy]) {
+            saved = files[legacy];
+            // Read-through migration into the canonical key.
+            files = { ...files, [key]: { ...saved } };
+            persistFiles();
+            break;
+          }
+        }
+      }
       current = saved ? { ...saved } : { ...defaults };
       notify();
       return { ...current };
@@ -191,7 +203,7 @@ export type AvSyncController = {
   /** Push the current shifts to mpv (instant, no reload). */
   apply(): void;
   /** Bind to a media id and apply its remembered (or default) shifts. */
-  openFile(key: string): void;
+  openFile(key: string, legacyKeys?: readonly string[]): void;
   /** Restore zero delays and stop reacting to settings. */
   dispose(): void;
 };
@@ -221,10 +233,10 @@ export function createAvSyncController(
   return {
     settings,
     apply,
-    openFile(key) {
+    openFile(key, legacyKeys) {
       // `settings.openFile` notifies, and the settings subscription applies
       // the restored shifts to mpv.
-      settings.openFile(key);
+      settings.openFile(key, legacyKeys);
     },
     dispose() {
       disposed = true;
@@ -333,7 +345,9 @@ export const avSync: PlayerExtension = {
   name: "Синхронизация A/V",
   setup(ctx): Unsubscribe {
     const controller = createAvSyncController(ctx.mpv, ctx.storage);
-    const stopOpen = ctx.onOpen((info) => controller.openFile(info.url));
+    const stopOpen = ctx.onOpen((info) =>
+      controller.openFile(info.contentKey || info.url, info.legacyKeys),
+    );
     const stopRow = ctx.ui.add("settings.menu", () => (
       <AvSyncSection settings={controller.settings} />
     ));

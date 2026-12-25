@@ -4,16 +4,18 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
 import { availableMonitors } from "@tauri-apps/api/window";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { CanvasVideoRenderer, FrameStream } from "../frameSink";
+import { CanvasVideoRenderer, FrameStream, clampCanvasRenderSize } from "../frameSink";
 import { formatTime } from "../playerHelpers";
 import { createExtensionStorage } from "./storage";
-import { PIP_COMMAND, PIP_ERROR, PIP_INIT, PIP_LAYOUT, PIP_REQUEST, PIP_STATE, type PipCommand, type PipInit, type PipState } from "./pipProtocol";
+import { PIP_COMMAND, PIP_ERROR, PIP_INIT, PIP_LAYOUT, PIP_REQUEST, PIP_STATE, PIP_SYNC_SIZE, type PipCommand, type PipInit, type PipState } from "./pipProtocol";
 import { pipCanvasRect, pipContentAspect, pipResizeFrame, PIP_MIN_WIDTH, PIP_MIN_HEIGHT, type PipFrameLayout, type PipResizeEdge } from "./pipVideoLayout";
 import { DEFAULT_DELAY_SEC, shouldHideChrome } from "./autoHidePolicy";
 import "./pipWindow.css";
 
 type Bounds = { x: number; y: number; width: number; height: number };
 const RESIZE_EDGES: readonly PipResizeEdge[] = ["North", "NorthEast", "East", "SouthEast", "South", "SouthWest", "West", "NorthWest"];
+const PIP_MAX_RENDER_WIDTH = 960;
+const PIP_MAX_RENDER_HEIGHT = 540;
 /** Движение мыши больше порога — перетаскивание окна; меньше — клик (play/pause). */
 const DRAG_THRESHOLD_PX = 4;
 
@@ -94,6 +96,24 @@ export function PipWindow() {
     let sourceLayout: PipFrameLayout | null = null;
     let frameSize = { width: 0, height: 0 };
     const syncAspect = () => { contentAspect.current = pipContentAspect(frameSize, sourceLayout); };
+    const syncPipFbo = () => {
+      const viewport = element.parentElement;
+      if (!viewport || !active) return;
+      const dpr = window.devicePixelRatio || 1;
+      const clamped = clampCanvasRenderSize(
+        viewport.clientWidth,
+        viewport.clientHeight,
+        dpr,
+        1.5,
+        PIP_MAX_RENDER_WIDTH,
+        PIP_MAX_RENDER_HEIGHT,
+      );
+      renderer.setDisplaySize(clamped.width, clamped.height);
+      void emitTo("main", PIP_SYNC_SIZE, {
+        width: clamped.width,
+        height: clamped.height,
+      }).catch(() => {});
+    };
     const applyLayout = () => {
       const viewport = element.parentElement!;
       const rect = pipCanvasRect({ width: viewport.clientWidth, height: viewport.clientHeight }, frameSize, sourceLayout);
@@ -102,8 +122,16 @@ export function PipWindow() {
       element.style.top = `${rect.top}px`;
       element.style.width = `${rect.width}px`;
       element.style.height = `${rect.height}px`;
+      const dpr = window.devicePixelRatio || 1;
+      renderer.setDisplaySize(
+        Math.round(rect.width * Math.min(dpr, 1.5)),
+        Math.round(rect.height * Math.min(dpr, 1.5)),
+      );
     };
-    const resizeObserver = new ResizeObserver(applyLayout);
+    const resizeObserver = new ResizeObserver(() => {
+      syncPipFbo();
+      applyLayout();
+    });
     resizeObserver.observe(element.parentElement!);
     const current = getCurrentWebviewWindow();
     const storage = createExtensionStorage("pip-mini-player");
@@ -113,6 +141,7 @@ export function PipWindow() {
     const keep = (stop: () => void) => { if (active) stops.push(stop); else stop(); };
     const save = () => {
       if (!restored) return;
+      syncPipFbo();
       clearTimeout(saveTimer);
       saveTimer = setTimeout(() => {
         void Promise.all([current.outerPosition(), current.innerSize()]).then(([position, size]) => {
@@ -127,6 +156,7 @@ export function PipWindow() {
           setState(payload.state);
           sourceLayout = payload.layout;
           syncAspect();
+          syncPipFbo();
           applyLayout();
           setReady(true);
           if (started) return;

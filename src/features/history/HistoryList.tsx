@@ -7,13 +7,13 @@
  */
 
 import { Badge, Button, EmptyState, ErrorState, ProgressBar, Spinner } from "../../design/primitives";
-import type { ApiId, HistoryListItem } from "../../api/types";
-import { openPlayer } from "../player";
+import type { HistoryListItem } from "../../api/types";
+import { openPlayerTarget } from "../player";
 import {
+  formatHistoryEntryTitle,
   formatHistoryUpdatedAt,
-  historyFileFallback,
+  historyItemTarget,
   historyProgressPercent,
-  historyRowTitle,
   isHistoryCompleted,
   sortHistoryForContinue,
 } from "./historyHelpers";
@@ -25,7 +25,7 @@ function HistoryRow({
 }: {
   entry: HistoryListItem;
   title: string;
-  onContinue: (fileId: ApiId, startAt: number | null) => void;
+  onContinue: (entry: HistoryListItem, startAt: number | null) => void;
 }) {
   const completed = isHistoryCompleted(entry);
   const percent = historyProgressPercent(entry);
@@ -50,7 +50,7 @@ function HistoryRow({
           size="sm"
           onClick={() =>
             onContinue(
-              entry.task_file_id,
+              entry,
               completed ? null : entry.position_sec,
             )
           }
@@ -73,12 +73,14 @@ export function HistoryList({
   items: HistoryListItem[];
   loading: boolean;
   error: string | null;
-  /** Optional file-id → display title map (library lookup). */
+  /** Optional id → display title override map. */
   titles?: ReadonlyMap<string, string> | null;
   onRetry?: () => void;
-  onContinue?: (fileId: ApiId, startAt: number | null) => void;
+  onContinue?: (entry: HistoryListItem, startAt: number | null) => void;
 }) {
-  const handleContinue = onContinue ?? ((fileId, startAt) => openPlayer(fileId, { startAt }));
+  const handleContinue =
+    onContinue ??
+    ((entry, startAt) => openPlayerTarget(historyItemTarget(entry), { startAt }));
   const titleMap = titles ?? new Map<string, string>();
 
   if (loading) {
@@ -106,9 +108,9 @@ export function HistoryList({
   return (
     <ul className="history-list">
       {sorted.map((entry) => {
-        const key = String(entry.task_file_id);
+        const key = entry.episode_id ?? String(entry.task_file_id ?? entry.id);
         const title =
-          historyRowTitle(entry) ?? titleMap.get(key) ?? historyFileFallback(entry.task_file_id);
+          titleMap.get(key) ?? formatHistoryEntryTitle(entry);
         return (
           <HistoryRow
             key={String(entry.id)}

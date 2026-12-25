@@ -295,7 +295,18 @@ export function createHrtfController(
     getChannels: () => channels,
     getStatus: () => status,
     async refreshChannels() {
-      channels = await readChannelCount(mpv);
+      if (disposed) return;
+      try {
+        channels = await readChannelCount(mpv);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (msg.includes("Плеер не запущен")) {
+          channels = 0;
+        } else {
+          warn(error);
+          channels = 0;
+        }
+      }
       apply();
     },
     apply,
@@ -409,7 +420,10 @@ export const hrtf: PlayerExtension = {
       <HrtfSection controller={controller} />
     ));
     // A file may already be playing when the extension mounts.
-    void controller.refreshChannels();
+    const initialSnap = ctx.getSnapshot();
+    if (initialSnap.file_loaded || initialSnap.url || initialSnap.tracks.length > 0) {
+      void controller.refreshChannels();
+    }
     return () => {
       stopRow();
       stopSnapshot();

@@ -395,7 +395,7 @@ describe("response shape normalization", () => {
     const room = normalizeRoomCreate({
       id: "r1",
       code: "ABCD2345",
-      ws_url: "wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345",
+      ws_url: "wss://api.seeans.ru/ws/rooms/ABCD2345",
     });
     expect(room.id).toBe("r1");
     expect(room.code).toBe("ABCD2345");
@@ -407,7 +407,7 @@ describe("response shape normalization", () => {
       room: {
         id: "r1",
         code: "ABCD2345",
-        ws_url: "wss://api.seans.tedeshi.ru/ws/rooms/ABCD2345",
+        ws_url: "wss://api.seeans.ru/ws/rooms/ABCD2345",
         task_file_id: 42,
         host_id: "u1",
       },
@@ -538,7 +538,7 @@ describe("401 handling", () => {
 
   it("apiUrl joins base path and encodes query params", () => {
     const url = apiUrl("/api/search", { query: "фильм", page: 2, skip: undefined });
-    expect(url.startsWith("https://api.seans.tedeshi.ru/api/search?")).toBe(true);
+    expect(url.startsWith("https://api.seeans.ru/api/search?")).toBe(true);
     expect(url).toContain("page=2");
     expect(url).not.toContain("skip");
   });

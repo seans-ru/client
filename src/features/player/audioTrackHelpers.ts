@@ -9,15 +9,29 @@
  *   ["dual_audio"]     → «Dual/Multi»
  */
 
-import type { PlaybackAudioTrack } from "../../api/playback";
+import type {
+  PlaybackAudioTrack,
+  PlaybackHlsVariant,
+  PlaybackSubtitleTrack,
+} from "../../api/playback";
+import type { PlayerTrack } from "./playerTypes";
 
 /** localStorage keys use this prefix (non-sensitive UI preference). */
 export const AUDIO_PREF_PREFIX = "seans.audio";
+/** localStorage key for the user's preferred HLS quality (`"no"` = ABR or bps). */
+export const HLS_QUALITY_STORAGE_KEY = "seans.player.hlsQuality";
 
 export type AudioPrefScope =
   | { kind: "movie"; mediaId: string }
-  /** Default product choice for series: per-episode. */
-  | { kind: "episode"; mediaId: string; fileId: string; season?: number | null; episode?: number | null }
+  /** Default product choice for series: per-episode (`seans.audio.ep.*` when `episodeId` is set). */
+  | {
+      kind: "episode";
+      mediaId: string;
+      fileId?: string;
+      episodeId?: string;
+      season?: number | null;
+      episode?: number | null;
+    }
   /** Opt-in whole-season preference. */
   | { kind: "season"; mediaId: string; season: number };
 
@@ -29,8 +43,10 @@ export function audioPrefKey(scope: AudioPrefScope): string {
     case "season":
       return `${AUDIO_PREF_PREFIX}.season.${scope.mediaId}:${scope.season}`;
     case "episode": {
-      // Prefer file id (stable, unique); season/episode are display-only fallback.
-      return `${AUDIO_PREF_PREFIX}.episode.${scope.mediaId}.${scope.fileId}`;
+      if (scope.episodeId) {
+        return `${AUDIO_PREF_PREFIX}.ep.${scope.mediaId}.${scope.episodeId}`;
+      }
+      return `${AUDIO_PREF_PREFIX}.episode.${scope.mediaId}.${scope.fileId ?? "unknown"}`;
     }
   }
 }
@@ -171,6 +187,28 @@ export function loadAudioPreference(key: string): string | null {
   }
 }
 
+/**
+ * Read-through preference migration: checks `canonicalKey` first; if absent,
+ * falls back to the first matching `legacyKey` and lazily copies its value to
+ * `canonicalKey` so existing user preferences are never lost.
+ */
+export function migrateAudioPreference(
+  canonicalKey: string,
+  legacyKeys: readonly string[],
+): string | null {
+  const current = loadAudioPreference(canonicalKey);
+  if (current != null) return current;
+  for (const legacy of legacyKeys) {
+    if (!legacy || legacy === canonicalKey) continue;
+    const val = loadAudioPreference(legacy);
+    if (val != null) {
+      saveAudioPreference(canonicalKey, val);
+      return val;
+    }
+  }
+  return null;
+}
+
 export function saveAudioPreference(key: string, trackId: string | number): void {
   if (typeof localStorage === "undefined") return;
   try {
@@ -178,6 +216,375 @@ export function saveAudioPreference(key: string, trackId: string | number): void
   } catch {
     // quota / private mode — preference is best-effort
   }
+}
+
+/** Default HLS quality preference: start at best available rung instead of FFmpeg's 240p-first `"no"`. */
+export const DEFAULT_HLS_QUALITY = "max";
+
+/** Sort HLS video variants from highest quality (height, then bandwidth) to lowest. */
+export function sortHlsVariantsDesc(
+  variants?: readonly PlaybackHlsVariant[] | null,
+): PlaybackHlsVariant[] {
+  if (!variants || variants.length === 0) return [];
+  return [...variants].sort(
+    (a, b) =>
+      (b.height ?? 0) - (a.height ?? 0) ||
+      (b.bandwidth ?? 0) - (a.bandwidth ?? 0) ||
+      String(b.id ?? "").localeCompare(String(a.id ?? "")),
+  );
+}
+
+/** Find an HLS variant by its id, label (case-insensitive), or numeric bandwidth. */
+export function findHlsVariantByKey(
+  key: string | null | undefined,
+  variants?: readonly PlaybackHlsVariant[] | null,
+): PlaybackHlsVariant | null {
+  const trimmed = String(key ?? "").trim();
+  if (!trimmed || !variants || variants.length === 0) return null;
+  const lower = trimmed.toLowerCase();
+  const byName = variants.find(
+    (v) =>
+      String(v.id ?? "").trim().toLowerCase() === lower ||
+      String(v.label ?? "").trim().toLowerCase() === lower,
+  );
+  if (byName) return byName;
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    const bps = Number.parseInt(trimmed, 10);
+    const byBps = variants.find((v) => v.bandwidth === bps);
+    if (byBps) return byBps;
+  }
+  return null;
+}
+
+/** Parse target vertical resolution from a quality name like `"1080p"` / `"720p"`. */
+function parseHeightFromQualityName(name: string): number | null {
+  const m = /^(\d{3,4})p$/i.exec(name.trim());
+  if (!m) return null;
+  const h = Number.parseInt(m[1], 10);
+  return Number.isFinite(h) && h > 0 ? h : null;
+}
+
+/**
+ * Resolve a stored HLS quality preference (`"max"`, `"min"`, `"no"`, `"1080p"`, `"720p"`, or bps)
+ * into the exact `hls-bitrate` value expected by `libmpv` for the current asset's `variants`.
+ */
+export function resolveHlsBitrateForVariants(
+  preference: string | null | undefined,
+  variants?: readonly PlaybackHlsVariant[] | null,
+): string {
+  const trimmed = String(preference ?? "").trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "max" || lower === "no") {
+    return DEFAULT_HLS_QUALITY;
+  }
+  if (lower === "min") return "min";
+
+  const sorted = sortHlsVariantsDesc(variants);
+  const matched = findHlsVariantByKey(trimmed, sorted);
+  if (matched) {
+    return matched.bandwidth > 0 ? String(matched.bandwidth) : DEFAULT_HLS_QUALITY;
+  }
+
+  // Legacy numeric bps stored from a different release: fall back safely instead of picking wrong rung.
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    return sorted.length > 0 ? DEFAULT_HLS_QUALITY : trimmed;
+  }
+
+  // Named rung (e.g. "1080p" or "720p") not present verbatim in this asset's variants:
+  // pick the highest rung whose height <= target, or the highest available rung overall.
+  const targetHeight = parseHeightFromQualityName(trimmed);
+  if (targetHeight != null && sorted.length > 0) {
+    const atOrBelow = sorted.find((v) => v.height > 0 && v.height <= targetHeight + 16);
+    const chosen = atOrBelow ?? sorted[0];
+    if (chosen && chosen.bandwidth > 0) {
+      return String(chosen.bandwidth);
+    }
+  }
+
+  return DEFAULT_HLS_QUALITY;
+}
+
+/**
+ * Load persisted HLS quality preference (`"max"` by default).
+ * Migrates legacy `"no"` (which caused FFmpeg HLS to always start at 240p) to `"max"`.
+ */
+export function loadHlsQuality(): string {
+  const raw = loadAudioPreference(HLS_QUALITY_STORAGE_KEY);
+  if (!raw) return DEFAULT_HLS_QUALITY;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "no" || lower === "max") return DEFAULT_HLS_QUALITY;
+  if (lower === "min") return "min";
+  if (/^[1-9]\d*$/.test(trimmed)) return trimmed;
+  if (/^\d{3,4}p$/i.test(trimmed)) return lower;
+  return trimmed;
+}
+
+export function saveHlsQuality(bitrate: string): void {
+  const trimmed = String(bitrate ?? "").trim();
+  if (!trimmed) return;
+  const lower = trimmed.toLowerCase();
+  // Never persist `"no"` as the default quality — it forces FFmpeg HLS to start at 240p.
+  const normalized = lower === "no" ? DEFAULT_HLS_QUALITY : trimmed;
+  saveAudioPreference(HLS_QUALITY_STORAGE_KEY, normalized);
+}
+
+/** Normalize ISO-639-1 / ISO-639-2 language tags to a canonical 2-letter code. */
+export function normalizeIso639Lang(lang: string | null | undefined): string {
+  const raw = String(lang ?? "").trim().toLowerCase().split(/[-_]/)[0] ?? "";
+  switch (raw) {
+    case "rus":
+    case "ru":
+      return "ru";
+    case "eng":
+    case "en":
+      return "en";
+    case "jpn":
+    case "ja":
+      return "ja";
+    case "ukr":
+    case "uk":
+      return "uk";
+    case "bel":
+    case "be":
+      return "be";
+    case "deu":
+    case "ger":
+    case "de":
+      return "de";
+    case "fra":
+    case "fre":
+    case "fr":
+      return "fr";
+    case "spa":
+    case "es":
+      return "es";
+    case "ita":
+    case "it":
+      return "it";
+    case "kor":
+    case "ko":
+      return "ko";
+    case "zho":
+    case "chi":
+    case "zh":
+      return "zh";
+    case "pol":
+    case "pl":
+      return "pl";
+    case "por":
+    case "pt":
+      return "pt";
+    case "":
+      return "";
+    default:
+      return raw;
+  }
+}
+
+function normLabel(value: string | null | undefined): string {
+  return String(value ?? "").trim().toLowerCase();
+}
+
+/**
+ * Resolve a backend `PlaybackAudioTrack` to the real mpv audio track id after
+ * `file_loaded`. NEVER returns `0` (which in mpv means `aid=no` / mute):
+ * returns `null` when no safe match exists.
+ */
+export function resolveMpvAudioTrackId(
+  target: PlaybackAudioTrack,
+  allApiTracks: readonly PlaybackAudioTrack[],
+  mpvTracks: readonly PlayerTrack[],
+): number | null {
+  const mpvAudio = mpvTracks.filter((t) => t.kind === "audio" && t.id > 0);
+  if (mpvAudio.length === 0) return null;
+
+  // Step 1: explicit mpv_track_id / track_index if present in mpv.
+  const explicit = target.mpv_track_id ?? target.track_index;
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) {
+    const found = mpvAudio.find((t) => t.id === explicit);
+    if (found) return found.id;
+  }
+
+  const wantExternal = isExternalAudioTrack(target);
+
+  // Step 2: exact normalized title / label / hls slug match (preferring matching external flag).
+  const candidateTitles = [
+    normLabel(target.title),
+    normLabel(target.label),
+    normLabel(target.hls_track_id),
+  ].filter((v) => v.length > 0);
+  if (candidateTitles.length > 0) {
+    const exact =
+      mpvAudio.find(
+        (t) => t.external === wantExternal && candidateTitles.includes(normLabel(t.title)),
+      ) ?? mpvAudio.find((t) => candidateTitles.includes(normLabel(t.title)));
+    if (exact) return exact.id;
+  }
+
+  // Step 3: normalized ISO-639 language + classified voiceover kind + external flag.
+  const wantLang = normalizeIso639Lang(target.language);
+  const wantKind = classifyAudioKind(target);
+  const langMatches = wantLang
+    ? mpvAudio.filter((t) => normalizeIso639Lang(t.lang) === wantLang)
+    : mpvAudio;
+  const poolByExternal = langMatches.filter((t) => t.external === wantExternal);
+  const scoped = poolByExternal.length > 0 ? poolByExternal : langMatches;
+
+  if (wantKind !== "other" && scoped.length > 0) {
+    const byKind = scoped.find((t) => classifyAudioKind(t) === wantKind);
+    if (byKind) return byKind.id;
+  }
+
+  // Step 4: positional index among external vs embedded tracks (only when
+  // language is unknown or matches — never silently pick a conflicting language).
+  const sameKindApi = allApiTracks.filter((t) => isExternalAudioTrack(t) === wantExternal);
+  const pos = sameKindApi.findIndex((t) => String(t.id) === String(target.id));
+  if (pos >= 0) {
+    const sameKindMpv = mpvAudio.filter((t) => t.external === wantExternal);
+    const candidate = sameKindMpv[pos];
+    if (candidate) {
+      const candLang = normalizeIso639Lang(candidate.lang);
+      if (!wantLang || !candLang || candLang === wantLang) {
+        return candidate.id;
+      }
+    }
+  }
+
+  // Fallback: if language matched uniquely, return that track.
+  if (wantLang && langMatches.length === 1) {
+    return langMatches[0].id;
+  }
+
+  // Step 5: if there is only a single audio track with no conflicting language,
+  // selecting it is safe; else return null so callers NEVER write `aid=0` (mute).
+  if (mpvAudio.length === 1) {
+    const onlyLang = normalizeIso639Lang(mpvAudio[0].lang);
+    if (!wantLang || !onlyLang || onlyLang === wantLang) {
+      return mpvAudio[0].id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a backend `PlaybackSubtitleTrack` to the real mpv subtitle track id
+ * after `file_loaded`. NEVER returns `0` (which turns subtitles off).
+ */
+export function resolveMpvSubtitleTrackId(
+  target: PlaybackSubtitleTrack,
+  allApiTracks: readonly PlaybackSubtitleTrack[],
+  mpvTracks: readonly PlayerTrack[],
+): number | null {
+  const mpvSubs = mpvTracks.filter((t) => t.kind === "sub" && t.id > 0);
+  if (mpvSubs.length === 0) return null;
+
+  // Step 1: explicit mpv_track_id / track_index.
+  const explicit = target.mpv_track_id ?? target.track_index;
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) {
+    const found = mpvSubs.find((t) => t.id === explicit);
+    if (found) return found.id;
+  }
+
+  const wantExternal = target.embedded === false;
+
+  // Step 2: exact normalized title / label match.
+  const candidateTitles = [normLabel(target.title), normLabel(target.label)].filter(
+    (v) => v.length > 0,
+  );
+  if (candidateTitles.length > 0) {
+    const exact =
+      mpvSubs.find(
+        (t) => t.external === wantExternal && candidateTitles.includes(normLabel(t.title)),
+      ) ?? mpvSubs.find((t) => candidateTitles.includes(normLabel(t.title)));
+    if (exact) return exact.id;
+  }
+
+  // Step 3: normalized ISO-639 language + external flag.
+  const wantLang = normalizeIso639Lang(target.language);
+  if (wantLang) {
+    const byLangExt = mpvSubs.filter(
+      (t) => t.external === wantExternal && normalizeIso639Lang(t.lang) === wantLang,
+    );
+    if (byLangExt.length === 1) return byLangExt[0].id;
+    if (byLangExt.length > 1) {
+      const apiLangMatches = allApiTracks.filter(
+        (s) =>
+          (s.embedded === false) === wantExternal &&
+          normalizeIso639Lang(s.language) === wantLang,
+      );
+      const idx = apiLangMatches.findIndex((s) => String(s.id) === String(target.id));
+      if (idx >= 0 && byLangExt[idx]) return byLangExt[idx].id;
+      return byLangExt[0].id;
+    }
+  }
+
+  // Step 4: positional index among external vs embedded subtitles (only when
+  // language is unknown or matches).
+  const sameKindApi = allApiTracks.filter((s) => (s.embedded === false) === wantExternal);
+  const pos = sameKindApi.findIndex((s) => String(s.id) === String(target.id));
+  if (pos >= 0) {
+    const sameKindMpv = mpvSubs.filter((t) => t.external === wantExternal);
+    const candidate = sameKindMpv[pos];
+    if (candidate) {
+      const candLang = normalizeIso639Lang(candidate.lang);
+      if (!wantLang || !candLang || candLang === wantLang) {
+        return candidate.id;
+      }
+    }
+  }
+
+  return null;
+}
+
+const SUB_FORMAT_PRIORITY: Record<string, number> = {
+  ass: 4,
+  ssa: 3,
+  srt: 2,
+  vtt: 1,
+};
+
+function subtitleFormatOf(track: PlaybackSubtitleTrack): string {
+  const explicit = String(track.format ?? "").trim().toLowerCase();
+  if (explicit) return explicit;
+  const rawUrl = String(track.url ?? "").split("?")[0]?.toLowerCase() ?? "";
+  if (rawUrl.endsWith(".ass")) return "ass";
+  if (rawUrl.endsWith(".ssa")) return "ssa";
+  if (rawUrl.endsWith(".srt")) return "srt";
+  if (rawUrl.endsWith(".vtt")) return "vtt";
+  return "";
+}
+
+/**
+ * Extract external subtitle URLs for `sub-files`, deduplicating duplicate
+ * format variants (preferring `.ass` > `.ssa` > `.srt` > `.vtt` for `libass`
+ * styling fidelity).
+ */
+export function selectExternalSubUrls(
+  tracks: readonly PlaybackSubtitleTrack[],
+): string[] {
+  const bestByGroup = new Map<
+    string,
+    { url: string; priority: number; order: number }
+  >();
+  let order = 0;
+  for (const track of tracks) {
+    if (track.embedded !== false) continue;
+    const url = String(track.url ?? "").trim();
+    if (!url) continue;
+    const groupKey = `${normalizeIso639Lang(track.language)}::${normLabel(track.title ?? track.label) || String(track.id)}`;
+    const fmt = subtitleFormatOf(track);
+    const priority = SUB_FORMAT_PRIORITY[fmt] ?? 0;
+    const existing = bestByGroup.get(groupKey);
+    if (!existing) {
+      bestByGroup.set(groupKey, { url, priority, order: order++ });
+    } else if (priority > existing.priority) {
+      bestByGroup.set(groupKey, { url, priority, order: existing.order });
+    }
+  }
+  return [...bestByGroup.values()]
+    .sort((a, b) => a.order - b.order)
+    .map((entry) => entry.url);
 }
 
 export function clearAudioPreference(key: string): void {
