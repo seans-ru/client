@@ -44,9 +44,9 @@ export function logHttpStart(
   return (status?: number, error?: unknown) => {
     const ms = Math.round(performance.now() - t0);
     if (error != null) {
-      console.warn(`[http] ${label} → ERROR (${ms}ms)`, error);
+      console.warn("[http] %s → ERROR (%dms)", label, ms, error);
     } else {
-      console.log(`[http] ${label} → ${status ?? "?"} (${ms}ms)`);
+      console.log("[http] %s → %s (%dms)", label, status ?? "?", ms);
     }
   };
 }

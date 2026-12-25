@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Seans Windows media client"
 authors = ["tedeshi"]
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.90"
 # Main binary name: seans.exe (set via [[bin]] below)
 
 [lib]
