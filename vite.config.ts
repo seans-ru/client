@@ -26,6 +26,7 @@ export default defineConfig({
     "import.meta.env.VITE_APP_COMMIT": JSON.stringify(readAppCommit()),
   },
   server: {
+    host: "127.0.0.1",
     port: 1420,
     strictPort: true,
     watch: {

@@ -2,12 +2,14 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { loadConfigFromFile } from "vite";
 
 type TauriConf = {
   productName: string;
   version: string;
   identifier: string;
   mainBinaryName?: string;
+  build?: { devUrl?: string };
   app: {
     windows: Array<{
       label?: string;
@@ -42,6 +44,16 @@ describe("tauri.conf.json identity", () => {
 
   it("names the main binary seans", () => {
     expect(conf.mainBinaryName).toBe("seans");
+  });
+
+  it("uses a loopback IPv4 dev endpoint matching the Vite host", async () => {
+    expect(conf.build?.devUrl).toBe("http://127.0.0.1:1420");
+    const loaded = await loadConfigFromFile(
+      { command: "serve", mode: "test" },
+      join(root, "vite.config.ts"),
+    );
+    expect(loaded?.config.server?.host).toBe("127.0.0.1");
+    expect(loaded?.config.server?.port).toBe(1420);
   });
 
   it("has a single main window 1280x800 with min 960x600", () => {
