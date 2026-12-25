@@ -23,6 +23,7 @@ type TauriConf = {
   bundle?: {
     publisher?: string;
     copyright?: string;
+    resources?: Record<string, string>;
   };
   plugins: Record<string, unknown>;
 };
@@ -77,7 +78,7 @@ describe("tauri.conf.json identity", () => {
     };
     expect(Array.isArray(updater.endpoints)).toBe(true);
     expect(updater.endpoints?.[0]).toBe(
-      "https://seans.tedeshi.ru/updates/latest.json",
+      "https://seeans.ru/updates/latest.json",
     );
     // Pinned release signing key (matches keys/tauri-updater.key, private half in CI secrets).
     expect(typeof updater.pubkey).toBe("string");
@@ -98,5 +99,10 @@ describe("tauri.conf.json identity", () => {
     expect(conf.bundle?.copyright).toBe("tedeshi");
     expect(conf.productName).toBe("Seans");
     expect(conf.version).toBe("0.1.0");
+  });
+
+  it("does not bundle libmpv into the installer (fetched to LOCALAPPDATA on first use)", () => {
+    const resources = conf.bundle?.resources ?? {};
+    expect(Object.keys(resources)).not.toContain("resources/mpv/*");
   });
 });

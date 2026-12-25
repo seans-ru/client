@@ -8,7 +8,11 @@
  * next playback/index poll updates it.
  */
 
-import type { PlaybackStream, PlaybackVideo } from "../../api/playback";
+import type {
+  PlaybackHls,
+  PlaybackStream,
+  PlaybackVideo,
+} from "../../api/playback";
 
 /** Player delivery mode derived from `stream`. */
 export type PlaybackMode =
@@ -67,7 +71,10 @@ function clampPct(n: number): number {
 export function resolvePlaybackMode(
   stream: Pick<PlaybackStream, "ready" | "complete"> | null | undefined,
   video?: Pick<PlaybackVideo, "url"> | null,
+  hls?: Pick<PlaybackHls, "master_url"> | null,
 ): PlaybackMode {
+  // HLS delivers a ready segmented VOD timeline with arbitrary seek.
+  if (hls?.master_url) return "vod";
   // Direct object URL = complete file, regardless of stream state.
   if (video?.url) return "vod";
   // `stream: null` = no worker heartbeat yet (unless video.url said otherwise).
@@ -131,14 +138,23 @@ export function resolveSeekLimit(input: {
   return { maxSeekableSec, seekableRatio, durationSec };
 }
 
-/** Build a `SeekLimit` from a playback `stream` + `video` pair. */
+/** Build a `SeekLimit` from a playback `stream` + `video` (+ optional `hls`) pair. */
 export function seekLimitFromPlayback(
   stream: Pick<
     PlaybackStream,
     "max_seekable_bytes" | "percent_seekable" | "complete" | "ready" | "size_bytes"
   > | null | undefined,
   video: Pick<PlaybackVideo, "size_bytes" | "duration_ms"> | null,
+  hls?: Pick<PlaybackHls, "master_url"> | null,
 ): SeekLimit {
+  if (hls?.master_url) {
+    const durationSec = resolveDurationSec({ durationMs: video?.duration_ms });
+    return {
+      maxSeekableSec: durationSec,
+      seekableRatio: 1,
+      durationSec,
+    };
+  }
   if (!stream) {
     // No heartbeat yet — waiting; duration may still be known.
     const durationSec = resolveDurationSec({ durationMs: video?.duration_ms });

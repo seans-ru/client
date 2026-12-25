@@ -21,11 +21,10 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use super::ffi::{
     self, MpvApi, MpvHandle, MpvNodeList, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
-    MPV_EVENT_END_FILE,
-    MPV_EVENT_FILE_LOADED, MPV_EVENT_IDLE, MPV_EVENT_PAUSE, MPV_EVENT_PLAYBACK_RESTART,
-    MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_TRACKS_CHANGED, MPV_EVENT_UNPAUSE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_NODE_ARRAY, MPV_FORMAT_NODE_MAP, MPV_FORMAT_STRING,
-    OPEN_FAILED_ERROR,
+    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_IDLE, MPV_EVENT_LOG_MESSAGE,
+    MPV_EVENT_PAUSE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
+    MPV_EVENT_TRACKS_CHANGED, MPV_EVENT_UNPAUSE, MPV_FORMAT_FLAG, MPV_FORMAT_NODE_ARRAY,
+    MPV_FORMAT_NODE_MAP, MPV_FORMAT_STRING, MPV_RENDER_UPDATE_FRAME, OPEN_FAILED_ERROR,
 };
 use super::frames;
 use super::gl;
@@ -33,6 +32,41 @@ use super::host::{self, HostWindow};
 
 /// Tauri event name carrying a full `PlayerSnapshot`.
 pub const PLAYER_STATE_EVENT: &str = "player://state";
+/// Tauri event name emitted when libmpv detects HTTP 401/403 on a stream/S3 URL.
+pub const PLAYER_URL_EXPIRED_EVENT: &str = "player://url-expired";
+
+/// Render caps and bounds.
+const MIN_FRAME_INTERVAL_60: Duration = Duration::from_nanos(16_666_667);
+const MIN_FRAME_INTERVAL_30: Duration = Duration::from_nanos(33_333_333);
+const MIN_FRAME_INTERVAL_15: Duration = Duration::from_nanos(66_666_667);
+const RENDER_MAX_WIDTH: i32 = 1920;
+const RENDER_MAX_HEIGHT: i32 = 1080;
+/// Cooldown between consecutive `player://url-expired` emissions.
+const URL_EXPIRED_COOLDOWN: Duration = Duration::from_secs(3);
+/// Window in which a logged HTTP 401/403 explains a subsequent `END_FILE` error.
+const HTTP_ERROR_FRESH_WINDOW: Duration = Duration::from_secs(5);
+
+/// Default lavf options (adds `seg_max_retry=3` for HLS resilience).
+/// Note: `timeout` was removed because newer libmpv/FFmpeg builds reject it as an AVOption;
+/// socket timeouts are controlled by mpv's `network-timeout`.
+pub(crate) const LAVF_DEMUXER_OPTS: &str =
+    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,seg_max_retry=3";
+
+/// HLS and external track options passed from `player_open`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OpenPlayerHlsOptions {
+    pub hls_bitrate: Option<String>,
+    pub external_sub_urls: Vec<String>,
+    pub prefer_subs_off: Option<bool>,
+}
+
+/// Payload for `player://url-expired`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayerUrlExpiredPayload {
+    pub position: f64,
+    pub reason: String,
+}
 
 /* ---------------------------------------------------------------- snapshot */
 
@@ -70,6 +104,14 @@ pub struct PlayerSnapshot {
     pub idle: bool,
     pub file_loaded: bool,
     pub url: String,
+    /// Active HLS `hls-bitrate` setting (`"no"` for ABR, `"max"`, `"min"`, or bps).
+    pub hls_bitrate: String,
+    /// Demuxer cache duration in seconds (`demuxer-cache-duration`).
+    pub demuxer_cache_duration: f64,
+    /// Most recent HTTP 401/403 status observed from mpv/ffmpeg log messages.
+    pub last_http_status: Option<u16>,
+    /// True when a stream/S3 URL expired and requires token refresh + reload.
+    pub url_expired: bool,
 }
 
 impl Default for PlayerSnapshot {
@@ -92,8 +134,20 @@ impl Default for PlayerSnapshot {
             idle: true,
             file_loaded: false,
             url: String::new(),
+            hls_bitrate: "max".to_string(),
+            demuxer_cache_duration: 0.0,
+            last_http_status: None,
+            url_expired: false,
         }
     }
+}
+
+/// Track & transport state restored after an in-place HLS quality reload (`loadfile replace`).
+#[derive(Debug, Clone)]
+struct PendingTrackRestore {
+    aid: Option<String>,
+    sid: Option<String>,
+    pause: Option<bool>,
 }
 
 /* ----------------------------------------------------------------- session */
@@ -115,6 +169,7 @@ struct SessionInner {
     app: AppHandle,
     stop: Arc<AtomicBool>,
     snapshot: SharedSnapshot,
+    pending_restore: Arc<Mutex<Option<PendingTrackRestore>>>,
     event_thread: Option<JoinHandle<()>>,
     /// Offscreen render loop (`vo=libmpv` → GL FBO → frame stream).
     render_stop: Arc<AtomicBool>,
@@ -163,16 +218,49 @@ impl RenderSignal {
         self.cv.notify_all();
     }
 
-    fn wait(&self, stop: &AtomicBool) {
+    /// Wait until notified or `stop` is set, coalescing bursts that arrive
+    /// before `throttle_until`. Returns `true` if a notification arrived.
+    fn wait_throttled(
+        &self,
+        stop: &AtomicBool,
+        throttle_until: Instant,
+        max_wait: Duration,
+    ) -> bool {
         let mut flag = self.flag.lock().unwrap_or_else(|e| e.into_inner());
         while !*flag && !stop.load(Ordering::SeqCst) {
+            let remaining = throttle_until.saturating_duration_since(Instant::now());
+            let wait = if remaining > Duration::ZERO && remaining < max_wait {
+                remaining
+            } else {
+                max_wait
+            };
             let (guard, _) = self
                 .cv
-                .wait_timeout(flag, Duration::from_millis(100))
+                .wait_timeout(flag, wait)
                 .unwrap_or_else(|e| e.into_inner());
             flag = guard;
+            if !*flag {
+                let _ = remaining;
+                if Instant::now() >= throttle_until {
+                    return false;
+                }
+            }
         }
-        *flag = false;
+        if *flag && !stop.load(Ordering::SeqCst) {
+            let remaining = throttle_until.saturating_duration_since(Instant::now());
+            if remaining > Duration::ZERO {
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(flag, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                flag = guard;
+            }
+            *flag = false;
+            true
+        } else {
+            *flag = false;
+            false
+        }
     }
 }
 
@@ -184,13 +272,15 @@ unsafe extern "C" fn on_render_update(user: *mut c_void) {
     signal.notify();
 }
 
-/// Owns the GL surface + mpv render context on its thread. Draws each new
-/// video frame into the hidden host window's default framebuffer, reads the
-/// pixels back and publishes them to the frame stream hub.
+/// Owns the GL surface + mpv render context on its thread. Draws each updated
+/// video frame into the offscreen texture-backed FBO, reads pixels back via
+/// the async 2-slot PBO ring (with reusable pooled buffers), and publishes
+/// zero-copy `Arc<FramePacket>` frames to the frame stream hub.
 fn render_loop(
     api: Arc<MpvApi>,
     handle: SendHandle,
     hwnd: isize,
+    app: AppHandle,
     size: Arc<RenderSize>,
     hub: Arc<frames::FrameHub>,
     stop: Arc<AtomicBool>,
@@ -233,52 +323,103 @@ fn render_loop(
 
     let mut rendered: u64 = 0;
     let mut render_errors: u32 = 0;
+    let mut last_frame_at = Instant::now() - MIN_FRAME_INTERVAL_60;
+    let mut pending_frame_pts = 0.0f64;
+
     while !stop.load(Ordering::SeqCst) {
-        unsafe { (*signal).wait(&stop) };
+        let minimized = app
+            .get_webview_window("main")
+            .and_then(|win| win.is_minimized().ok())
+            .unwrap_or(false);
+        let (cur_w, cur_h) = gl.size();
+        let min_interval = if minimized {
+            if cur_w * cur_h <= 640 * 360 {
+                MIN_FRAME_INTERVAL_30
+            } else {
+                MIN_FRAME_INTERVAL_15
+            }
+        } else {
+            MIN_FRAME_INTERVAL_60
+        };
+
+        let throttle_until = last_frame_at + min_interval;
+        let max_wait = if gl.has_pending_pbo() {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(100)
+        };
+        let notified = unsafe { (*signal).wait_throttled(&stop, throttle_until, max_wait) };
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let (w, h) = size.get();
-        if let Err(e) = gl.resize(w, h) {
-            eprintln!("[player] GL resize: {e}");
+
+        let (target_w, target_h) = size.get();
+        let resized = (target_w, target_h) != gl.size();
+        if resized {
+            if let Err(e) = gl.resize(target_w, target_h) {
+                eprintln!("[player] GL resize: {e}");
+            }
         }
         let (fw, fh) = gl.size();
-        // Render into OUR texture-backed FBO (not the hidden window surface —
-        // that path produced all-zero readbacks).
+
+        // If we didn't resize and were only draining a pending PBO frame,
+        // publish it without invoking mpv_render_context_render.
+        if !resized && !notified {
+            if gl.has_pending_pbo() {
+                let len = (fw as usize) * (fh as usize) * 4;
+                let mut buf = hub.acquire_buffer(len);
+                if gl.poll_pending_pbo_into(&mut buf) {
+                    hub.publish(Arc::new(frames::FramePacket {
+                        width: fw as u32,
+                        height: fh as u32,
+                        pts: pending_frame_pts,
+                        pixels: Arc::new(buf),
+                    }));
+                    rendered += 1;
+                }
+            }
+            continue;
+        }
+
         let fbo = ffi::MpvOpenGLFbo {
             fbo: gl.fbo_id(),
             w: fw,
             h: fh,
             internal_format: gl.internal_format(),
         };
-        unsafe {
-            api.render_context_update(rctx);
+        let flags = unsafe { api.render_context_update(rctx) };
+        if !resized && (flags & MPV_RENDER_UPDATE_FRAME) == 0 {
+            continue;
         }
+
         match unsafe { api.render_context_render(rctx, &fbo, false) } {
             Ok(()) => {
-                let pixels = gl.read_pixels();
+                last_frame_at = Instant::now();
                 let pts = unsafe { api.get_property_f64(handle, "time-pos") }.unwrap_or(0.0);
-                hub.publish(frames::FramePacket {
-                    width: fw as u32,
-                    height: fh as u32,
-                    pts,
-                    pixels,
-                });
-                rendered += 1;
-                // Periodic breadcrumb: proves frames flow and shows whether
-                // the picture is actually non-black (mid-frame pixel).
-                if rendered == 1 || rendered % 120 == 0 {
-                    let packet = hub.peek().map(|(_, p)| p);
-                    if let Some(p) = packet {
-                        let mid = (((p.height / 2) as usize) * (p.width as usize)
-                            + (p.width / 2) as usize)
+                let len = (fw as usize) * (fh as usize) * 4;
+                let mut buf = hub.acquire_buffer(len);
+                if gl.read_pixels_pbo_into(&mut buf) {
+                    if rendered == 1 || (rendered + 1) % 120 == 0 {
+                        let mid = (((fh / 2) as usize) * (fw as usize)
+                            + (fw / 2) as usize)
                             * 4;
-                        let px = p.pixels.get(mid..mid + 4).unwrap_or(&[0, 0, 0, 0]);
+                        let px = buf.get(mid..mid + 4).unwrap_or(&[0, 0, 0, 0]);
                         println!(
                             "[player] frames={} size={}x{} pts={:.2} mid_px=RGBA{}/{}/{}/{}",
-                            rendered, p.width, p.height, p.pts, px[0], px[1], px[2], px[3]
+                            rendered + 1, fw, fh, pts, px[0], px[1], px[2], px[3]
                         );
                     }
+                    hub.publish(Arc::new(frames::FramePacket {
+                        width: fw as u32,
+                        height: fh as u32,
+                        pts,
+                        pixels: Arc::new(buf),
+                    }));
+                    rendered += 1;
+                    pending_frame_pts = pts;
+                } else {
+                    // Hold onto the timestamp of the in-flight PBO slot.
+                    pending_frame_pts = pts;
                 }
             }
             Err(e) => {
@@ -336,6 +477,93 @@ pub fn clamp_seek(seconds: f64, duration: f64) -> f64 {
         f64::MAX
     };
     seconds.max(lo).min(hi)
+}
+
+/// Uniformly clamp render dimensions into `(max_w, max_h)` while preserving
+/// the requested aspect ratio and rounding to even dimensions `>= 2`.
+/// Keeps mpv `osd-dimensions` and `PipWindow` layout strictly consistent.
+pub fn clamp_render_dimensions(width: i32, height: i32, max_w: i32, max_h: i32) -> (i32, i32) {
+    let w = width.max(2);
+    let h = height.max(2);
+    let limit_w = (max_w.max(2) & !1).max(2);
+    let limit_h = (max_h.max(2) & !1).max(2);
+
+    let scale = (limit_w as f64 / w as f64)
+        .min(limit_h as f64 / h as f64)
+        .min(1.0);
+    let out_w = (((w as f64) * scale).round() as i32).clamp(2, limit_w) & !1;
+    let out_h = (((h as f64) * scale).round() as i32).clamp(2, limit_h) & !1;
+    (out_w.max(2), out_h.max(2))
+}
+
+/// Validate an `hls-bitrate` setting: `"no"`, `"min"`, `"max"`, or a positive
+/// integer bps string. Rejects empty, zero, negative, floats, and injection junk.
+pub fn validate_hls_bitrate(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("hls-bitrate is empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "no" | "min" | "max") {
+        return Ok(lower);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid hls-bitrate: {raw}"));
+    }
+    match trimmed.parse::<u64>() {
+        Ok(bps) if bps > 0 => Ok(bps.to_string()),
+        _ => Err(format!("hls-bitrate must be > 0: {raw}")),
+    }
+}
+
+/// Sanitize an HTTP header field for mpv `http-header-fields`: strips/rejects
+/// CR/LF injection characters.
+pub fn sanitize_http_header_field(field: &str) -> Option<String> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn contains_status_token(text: &str, code: u16) -> bool {
+    let needle = code.to_string();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(&needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Detect HTTP 401/403 auth/expiry failures from mpv/ffmpeg/hls log messages.
+pub fn detect_http_auth_error(prefix: &str, text: &str) -> Option<u16> {
+    let p = prefix.trim().to_ascii_lowercase();
+    let relevant_prefix = matches!(
+        p.as_str(),
+        "ffmpeg" | "lavf" | "hls" | "http" | "curl" | "demux" | "demuxer" | "stream"
+    );
+    if !relevant_prefix {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if contains_status_token(&lower, 403)
+        || lower.contains("forbidden")
+        || lower.contains("access denied")
+    {
+        return Some(403);
+    }
+    if contains_status_token(&lower, 401) || lower.contains("unauthorized") {
+        return Some(401);
+    }
+    None
 }
 
 /// Property value accepted by the extension bridge (`player_set_property`).
@@ -502,6 +730,13 @@ unsafe fn refresh_snapshot(api: &MpvApi, handle: *mut MpvHandle, snap: &mut Play
     snap.file_loaded = api
         .get_property_flag(handle, "file-loaded")
         .unwrap_or(snap.file_loaded);
+    snap.hls_bitrate = api
+        .get_property_string(handle, "hls-bitrate")
+        .unwrap_or_else(|_| snap.hls_bitrate.clone());
+    snap.demuxer_cache_duration = api
+        .get_property_f64(handle, "demuxer-cache-duration")
+        .unwrap_or(0.0)
+        .max(0.0);
     snap.tracks = read_tracks(api, handle);
 }
 
@@ -538,18 +773,40 @@ fn set_webview_transparent(app: &AppHandle, transparent: bool) {
 
 /// Open `url` in a fresh libmpv session bound to a child HWND of `parent_hwnd`.
 ///
-/// `external_audio_urls` are attached as mpv `audio-files` (non-embedded tracks).
+/// `external_audio_urls` are attached via `MPV_FORMAT_NODE_ARRAY` (`audio-files`).
+/// `hls_options` configures `hls-bitrate`, `sub-files`, and `sub-auto`.
 pub fn open(
     app: AppHandle,
     url: String,
     parent_hwnd: isize,
     start_at: Option<f64>,
     external_audio_urls: Vec<String>,
+    hls_options: OpenPlayerHlsOptions,
 ) -> Result<(), String> {
     // Tear down any previous session *outside* the new one's lock (join-safe).
     destroy();
 
-    let api = super::load_api()?;
+    let validated_bitrate = match hls_options.hls_bitrate.as_deref().map(str::trim) {
+        Some("") | None => "max".to_string(),
+        Some(raw) => validate_hls_bitrate(raw)?,
+    };
+    let audio_urls: Vec<String> = external_audio_urls
+        .into_iter()
+        .filter(|u| !u.trim().is_empty())
+        .collect();
+    let sub_urls: Vec<String> = hls_options
+        .external_sub_urls
+        .into_iter()
+        .filter(|u| !u.trim().is_empty())
+        .collect();
+
+    let api = match super::load_api_with_app(Some(&app)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[player] load libmpv failed: {e}");
+            return Err(e);
+        }
+    };
     let host = HostWindow::create(parent_hwnd)?;
 
     let handle = unsafe { api.create()? };
@@ -574,25 +831,44 @@ pub fn open(
     let _ = unsafe { api.set_option_string(handle, "osc", "no") };
     let _ = unsafe { api.set_option_string(handle, "input-default-bindings", "no") };
     let _ = unsafe { api.set_option_string(handle, "input-cursor", "no") };
-    // External (non-embedded) audio tracks: ac3/m4a sidecar files.
-    if !external_audio_urls.is_empty() {
-        let joined = external_audio_urls
-            .iter()
-            .filter(|u| !u.trim().is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(":");
-        if !joined.is_empty() {
-            let _ = unsafe { api.set_option_string(handle, "audio-files", &joined) };
-        }
+    // High-quality OpenGL/libmpv scaling and dithering into the RGBA8 FBO.
+    let _ = unsafe { api.set_option_string(handle, "scale", "lanczos") };
+    let _ = unsafe { api.set_option_string(handle, "cscale", "lanczos") };
+    let _ = unsafe { api.set_option_string(handle, "dscale", "lanczos") };
+    let _ = unsafe { api.set_option_string(handle, "correct-downscaling", "yes") };
+    let _ = unsafe { api.set_option_string(handle, "linear-downscaling", "yes") };
+    let _ = unsafe { api.set_option_string(handle, "sigmoid-upscaling", "yes") };
+    let _ = unsafe { api.set_option_string(handle, "dither-depth", "auto") };
+    // Slow object storage: buckets.ru roundtrips of several seconds are normal
+    // (see the s3-check timeout note in the backend), so give the HTTP layer
+    // headroom instead of ffmpeg's few-second default and allow HLS segment retries.
+    let _ = unsafe { api.set_option_string(handle, "network-timeout", "60") };
+    let _ = unsafe { api.set_option_string(handle, "demuxer-lavf-o", LAVF_DEMUXER_OPTS) };
+    // HLS bitrate selection ("max" = highest quality / 1080p by default, "no" = ABR, or explicit bps cap).
+    let _ = unsafe { api.set_option_string(handle, "hls-bitrate", &validated_bitrate) };
+
+    // External audio & subtitle tracks via MPV_FORMAT_NODE_ARRAY so colons in
+    // `https://` URLs and query parameters are never split.
+    if !audio_urls.is_empty() {
+        let _ = unsafe { api.set_option_stringlist(handle, "audio-files", &audio_urls) };
     }
-    // Do not set force-window: it can allocate a black surface before the
-    // first frame and confuse the embed path on some builds.
+    if !sub_urls.is_empty() {
+        let _ = unsafe { api.set_option_stringlist(handle, "sub-files", &sub_urls) };
+    }
+    if !sub_urls.is_empty() || hls_options.prefer_subs_off == Some(true) {
+        let _ = unsafe { api.set_option_string(handle, "sub-auto", "no") };
+    }
+    // Do NOT forward JWT in `http-header-fields`: HLS playlists authenticate via
+    // media-scoped read-only `?st=` and segments/subtitles go directly to S3.
 
     if let Err(e) = unsafe { api.initialize(handle) } {
         unsafe { api.terminate_destroy(handle) };
         return Err(e);
     }
+
+    // Subscribe to warn-level log messages so HTTP 401/403 expiry on `?st=` or
+    // S3 presigned URLs triggers automatic token refresh + seamless reload.
+    let _ = unsafe { api.request_log_messages(handle, "warn") };
 
     // Size the hidden GL anchor window to the default render target; the
     // frontend overrides this via `player_sync_size` with the canvas size.
@@ -607,47 +883,63 @@ pub fn open(
 
     let mut snapshot = PlayerSnapshot {
         url: url.clone(),
+        hls_bitrate: validated_bitrate,
         ..Default::default()
     };
 
-    // Load the presigned media URL (any container/codec libmpv supports).
+    // Load the media URL (HLS master.m3u8, presigned VOD, or progressive).
     let load_error =
         unsafe { api.command(handle, &["loadfile", url.as_str(), "replace"]) }.err();
-    if load_error.is_some() {
-        snapshot.error = Some(OPEN_FAILED_ERROR.to_string());
+    let load_error_text = load_error.map(|detail| {
+        eprintln!("[player] loadfile failed: {detail}");
+        format!("{OPEN_FAILED_ERROR}: {detail}")
+    });
+    if let Some(text) = &load_error_text {
+        snapshot.error = Some(text.clone());
         snapshot.pause = true;
     }
     unsafe { refresh_snapshot(&api, handle, &mut snapshot) };
-    if load_error.is_some() {
-        snapshot.error = Some(OPEN_FAILED_ERROR.to_string());
+    if let Some(text) = load_error_text {
+        snapshot.error = Some(text);
     }
     emit_state(&app, &snapshot);
 
     let shared: SharedSnapshot = Arc::new(Mutex::new(snapshot));
+    let pending_restore: Arc<Mutex<Option<PendingTrackRestore>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
 
     let thread_api = api.clone();
     let thread_app = app.clone();
     let thread_stop = stop.clone();
     let thread_snap = shared.clone();
+    let thread_restore = pending_restore.clone();
     let thread_handle = SendHandle(handle);
     let event_thread = std::thread::spawn(move || {
-        event_loop(thread_api, thread_handle, thread_app, thread_stop, thread_snap);
+        event_loop(
+            thread_api,
+            thread_handle,
+            thread_app,
+            thread_stop,
+            thread_snap,
+            thread_restore,
+        );
     });
 
     // Offscreen render loop: mpv → GL → frame stream (page canvas).
     let (anchor_w, anchor_h) = host.client_size();
-    let render_size = RenderSize::new(anchor_w, anchor_h);
+    let (clamped_w, clamped_h) = clamp_render_dimensions(anchor_w, anchor_h, RENDER_MAX_WIDTH, RENDER_MAX_HEIGHT);
+    let render_size = RenderSize::new(clamped_w, clamped_h);
     let render_stop = Arc::new(AtomicBool::new(false));
     let render_thread = {
         let api = api.clone();
         let handle = SendHandle(handle);
         let hwnd = host.hwnd();
+        let render_app = app.clone();
         let size = render_size.clone();
         let hub = frames::hub();
         let stop = render_stop.clone();
         std::thread::spawn(move || {
-            render_loop(api, handle, hwnd, size, hub, stop);
+            render_loop(api, handle, hwnd, render_app, size, hub, stop);
         })
     };
     let _ = frames::ensure_started();
@@ -659,6 +951,7 @@ pub fn open(
         app,
         stop,
         snapshot: shared,
+        pending_restore,
         event_thread: Some(event_thread),
         render_stop,
         render_thread: Some(render_thread),
@@ -909,6 +1202,229 @@ pub fn set_subtitle_track(id: Option<i64>) -> Result<(), String> {
     })
 }
 
+/// Set HLS bitrate selection (`"no"`, `"min"`, `"max"`, or positive integer bps).
+///
+/// libmpv / FFmpeg's HLS demuxer reads `hls-bitrate` only when opening a playlist
+/// (`read_header`); setting the property on an active HLS stream is a no-op.
+/// Therefore, when a media URL is currently open, we set `hls-bitrate` and perform
+/// an in-place `loadfile <url> replace` preserving position, pause state, audio
+/// track, and subtitle track.
+pub fn set_hls_bitrate(bitrate: String) -> Result<(), String> {
+    let validated = validate_hls_bitrate(&bitrate)?;
+    let mut guard = session()
+        .inner
+        .lock()
+        .map_err(|e| format!("player lock: {e}"))?;
+    let inner = guard.as_mut().ok_or("Плеер не запущен")?;
+
+    let api = inner.api.clone();
+    let handle = inner.handle;
+    let shared = inner.snapshot.clone();
+    let app = inner.app.clone();
+    let pending_restore = inner.pending_restore.clone();
+
+    unsafe {
+        api.set_property_string(handle, "hls-bitrate", &validated)?;
+
+        let (url, fallback_pos, fallback_pause, was_loaded) = shared
+            .lock()
+            .map(|s| (s.url.clone(), s.position, s.pause, s.file_loaded))
+            .unwrap_or_default();
+
+        if !url.trim().is_empty() {
+            let pos = api
+                .get_property_f64(handle, "time-pos")
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(fallback_pos);
+            let paused = api
+                .get_property_flag(handle, "pause")
+                .unwrap_or(fallback_pause);
+            let cur_aid = api
+                .get_property_string(handle, "aid")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "no" && s != "auto");
+            let cur_sid = api
+                .get_property_string(handle, "sid")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Ok(mut restore) = pending_restore.lock() {
+                *restore = Some(PendingTrackRestore {
+                    aid: cur_aid,
+                    sid: cur_sid,
+                    pause: Some(paused),
+                });
+            }
+
+            if pos.is_finite() && pos > 0.0 {
+                let _ = api.set_property_string(handle, "start", &format!("{pos:.3}"));
+            } else {
+                let _ = api.set_property_string(handle, "start", "0.000");
+            }
+            let _ = api.set_property_flag(handle, "pause", paused);
+            api.command(handle, &["loadfile", &url, "replace"])?;
+
+            if let Ok(mut snap) = shared.lock() {
+                snap.hls_bitrate = validated;
+                snap.position = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+                snap.pause = paused;
+                snap.eof = false;
+                snap.error = None;
+                snap.url_expired = false;
+                snap.last_http_status = None;
+                if was_loaded {
+                    snap.file_loaded = false;
+                }
+            }
+        } else if let Ok(mut snap) = shared.lock() {
+            snap.hls_bitrate = validated;
+        }
+
+        if let Ok(snap) = shared.lock() {
+            emit_state(&app, &snap);
+        }
+    }
+    Ok(())
+}
+
+/// Dynamically attach an external subtitle track (`.ass`/`.ssa`/`.srt`/`.vtt`).
+pub fn add_subtitle(
+    url: String,
+    title: Option<String>,
+    lang: Option<String>,
+    select: Option<bool>,
+) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err("subtitle url is empty".to_string());
+    }
+    let select_mode = if select.unwrap_or(true) {
+        "select"
+    } else {
+        "auto"
+    };
+    let title = title.unwrap_or_default();
+    let lang = lang.unwrap_or_default();
+    with_session(|api, handle, shared| {
+        unsafe {
+            api.command(handle, &["sub-add", &url, select_mode, &title, &lang])?;
+            if let Ok(mut snap) = shared.lock() {
+                snap.tracks = read_tracks(api, handle);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Dynamically attach an external audio track (`.ac3`/`.m4a`/`.aac`).
+pub fn add_audio(
+    url: String,
+    title: Option<String>,
+    lang: Option<String>,
+    select: Option<bool>,
+) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err("audio url is empty".to_string());
+    }
+    let select_mode = if select.unwrap_or(false) {
+        "select"
+    } else {
+        "auto"
+    };
+    let title = title.unwrap_or_default();
+    let lang = lang.unwrap_or_default();
+    with_session(|api, handle, shared| {
+        unsafe {
+            api.command(handle, &["audio-add", &url, select_mode, &title, &lang])?;
+            if let Ok(mut snap) = shared.lock() {
+                snap.tracks = read_tracks(api, handle);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Seamlessly reload the current file (`loadfile <url> replace`) at `start_at`
+/// without destroying `MpvHandle`, WGL/GL context, FBO, render thread, or
+/// loopback frame stream.
+pub fn reload(
+    url: String,
+    start_at: Option<f64>,
+    external_audio_urls: Vec<String>,
+    external_sub_urls: Vec<String>,
+    hls_bitrate: Option<String>,
+    pause: Option<bool>,
+) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err(OPEN_FAILED_ERROR.to_string());
+    }
+    let validated_bitrate = match hls_bitrate.as_deref() {
+        Some(raw) => Some(validate_hls_bitrate(raw)?),
+        None => None,
+    };
+    let audio_urls: Vec<String> = external_audio_urls
+        .into_iter()
+        .filter(|u| !u.trim().is_empty())
+        .collect();
+    let sub_urls: Vec<String> = external_sub_urls
+        .into_iter()
+        .filter(|u| !u.trim().is_empty())
+        .collect();
+
+    let mut guard = session()
+        .inner
+        .lock()
+        .map_err(|e| format!("player lock: {e}"))?;
+    let inner = guard.as_mut().ok_or("Плеер не запущен")?;
+    let api = inner.api.clone();
+    let handle = inner.handle;
+    let shared = inner.snapshot.clone();
+    let app = inner.app.clone();
+    if let Ok(mut restore) = inner.pending_restore.lock() {
+        *restore = None;
+    }
+
+    unsafe {
+        // Clear previous external track lists before applying the fresh URLs.
+        let _ = api.set_property_flag(handle, "audio-files-clr", true);
+        let _ = api.set_property_flag(handle, "sub-files-clr", true);
+        if !audio_urls.is_empty() {
+            let _ = api.set_property_stringlist(handle, "audio-files", &audio_urls);
+        }
+        if !sub_urls.is_empty() {
+            let _ = api.set_property_stringlist(handle, "sub-files", &sub_urls);
+        }
+        if let Some(ref br) = validated_bitrate {
+            let _ = api.set_property_string(handle, "hls-bitrate", br);
+        }
+
+        let start_sec = start_at.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0);
+        let _ = api.set_property_string(handle, "start", &format!("{start_sec:.3}"));
+        let target_pause = pause.unwrap_or(false);
+        let _ = api.set_property_flag(handle, "pause", target_pause);
+
+        api.command(handle, &["loadfile", &url, "replace"])?;
+
+        if let Ok(mut snap) = shared.lock() {
+            snap.url = url.clone();
+            snap.position = start_sec;
+            snap.pause = target_pause;
+            snap.eof = false;
+            snap.error = None;
+            snap.url_expired = false;
+            snap.last_http_status = None;
+            snap.file_loaded = false;
+            if let Some(br) = validated_bitrate {
+                snap.hls_bitrate = br;
+            }
+            emit_state(&app, &snap);
+        }
+    }
+    Ok(())
+}
+
 pub fn list_tracks() -> Result<Vec<TrackInfo>, String> {
     with_session(|api, handle, shared| {
         let tracks = unsafe { read_tracks(api, handle) };
@@ -995,14 +1511,15 @@ pub fn sync_host_size() {
 }
 
 /// Size the frame stream render target (JS `player_sync_size`, physical px).
-/// The hidden GL anchor window tracks the same size — its client area *is*
-/// the default framebuffer mpv renders into. x/y are ignored (nothing is
-/// positioned on screen anymore).
+/// Applies a uniform even-dimension clamp to 1920×1080 (preserving aspect
+/// ratio so mpv `osd-dimensions` and `PipWindow` layout stay consistent).
 pub fn sync_host_rect(_x: i32, _y: i32, width: i32, height: i32) {
+    let (clamped_w, clamped_h) =
+        clamp_render_dimensions(width, height, RENDER_MAX_WIDTH, RENDER_MAX_HEIGHT);
     if let Ok(mut guard) = session().inner.lock() {
         if let Some(inner) = guard.as_mut() {
-            inner.render_size.set(width, height);
-            inner.host.set_video_rect(0, 0, width, height);
+            inner.render_size.set(clamped_w, clamped_h);
+            inner.host.set_video_rect(0, 0, clamped_w, clamped_h);
         }
     }
 }
@@ -1015,10 +1532,30 @@ fn event_loop(
     app: AppHandle,
     stop: Arc<AtomicBool>,
     snapshot: SharedSnapshot,
+    pending_restore: Arc<Mutex<Option<PendingTrackRestore>>>,
 ) {
     let handle = handle.0;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut pending_emit = false;
+    let mut last_http_err: Option<(u16, Instant)> = None;
+    let mut last_expired_emit: Option<Instant> = None;
+
+    let mut emit_url_expired = |position: f64, status: u16| {
+        let now = Instant::now();
+        let cooled_down = last_expired_emit
+            .map(|prev| now.duration_since(prev) >= URL_EXPIRED_COOLDOWN)
+            .unwrap_or(true);
+        if cooled_down {
+            last_expired_emit = Some(now);
+            let _ = app.emit(
+                PLAYER_URL_EXPIRED_EVENT,
+                PlayerUrlExpiredPayload {
+                    position,
+                    reason: format!("http_{status}"),
+                },
+            );
+        }
+    };
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -1030,22 +1567,73 @@ fn event_loop(
             let event_id = unsafe { (*event).event_id };
             match event_id {
                 MPV_EVENT_SHUTDOWN => break,
-                MPV_EVENT_END_FILE => {
-                    let reason = unsafe {
-                        let data = (*event).data as *const ffi::MpvEventEndFile;
+                MPV_EVENT_LOG_MESSAGE => {
+                    let msg_opt = unsafe {
+                        let data = (*event).data as *const ffi::MpvEventLogMessage;
                         if data.is_null() {
-                            0
+                            None
                         } else {
-                            (*data).reason
+                            let prefix = ffi::cstr_from_ptr((*data).prefix).unwrap_or_default();
+                            let text = ffi::cstr_from_ptr((*data).text).unwrap_or_default();
+                            Some((prefix, text))
                         }
                     };
-                    if let Ok(mut snap) = snapshot.lock() {
-                        if reason == MPV_END_FILE_REASON_ERROR {
-                            snap.error = Some(OPEN_FAILED_ERROR.to_string());
-                            snap.pause = true;
-                            snap.file_loaded = false;
-                            emit_state(&app, &snap);
-                        } else if reason == MPV_END_FILE_REASON_EOF {
+                    if let Some((prefix, text)) = msg_opt {
+                        if let Some(status) = detect_http_auth_error(&prefix, &text) {
+                            last_http_err = Some((status, Instant::now()));
+                            let pos = if let Ok(mut snap) = snapshot.lock() {
+                                snap.last_http_status = Some(status);
+                                snap.url_expired = true;
+                                snap.position
+                            } else {
+                                0.0
+                            };
+                            emit_url_expired(pos, status);
+                        }
+                    }
+                }
+                MPV_EVENT_END_FILE => {
+                    let (reason, code) = unsafe {
+                        let data = (*event).data as *const ffi::MpvEventEndFile;
+                        if data.is_null() {
+                            (0, 0)
+                        } else {
+                            ((*data).reason, (*data).error)
+                        }
+                    };
+                    if reason == MPV_END_FILE_REASON_ERROR {
+                        let fresh_http = last_http_err.and_then(|(status, ts)| {
+                            if ts.elapsed() <= HTTP_ERROR_FRESH_WINDOW {
+                                Some(status)
+                            } else {
+                                None
+                            }
+                        });
+                        let pos = snapshot.lock().map(|s| s.position).unwrap_or(0.0);
+                        if let Some(status) = fresh_http {
+                            // Notify JS immediately to refresh token + reload
+                            // without flashing the error screen first.
+                            emit_url_expired(pos, status);
+                        }
+                        if let Ok(mut snap) = snapshot.lock() {
+                            if let Some(status) = fresh_http {
+                                snap.last_http_status = Some(status);
+                                snap.url_expired = true;
+                                snap.pause = true;
+                                emit_state(&app, &snap);
+                            } else {
+                                // Keep the real mpv reason (timeout / HTTP error /
+                                // unsupported...) instead of one opaque string.
+                                let detail = api.error_text(code);
+                                eprintln!("[player] open failed: code={code} {detail}");
+                                snap.error = Some(format!("{OPEN_FAILED_ERROR}: {detail}"));
+                                snap.pause = true;
+                                snap.file_loaded = false;
+                                emit_state(&app, &snap);
+                            }
+                        }
+                    } else if reason == MPV_END_FILE_REASON_EOF {
+                        if let Ok(mut snap) = snapshot.lock() {
                             snap.eof = true;
                             snap.pause = true;
                             emit_state(&app, &snap);
@@ -1055,11 +1643,41 @@ fn event_loop(
                 MPV_EVENT_FILE_LOADED
                 | MPV_EVENT_PLAYBACK_RESTART
                 | MPV_EVENT_TRACKS_CHANGED => {
+                    if event_id == MPV_EVENT_FILE_LOADED {
+                        let restore_opt = pending_restore
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
+                        if let Some(restore) = restore_opt {
+                            unsafe {
+                                if let Some(ref aid) = restore.aid {
+                                    let cur = api.get_property_string(handle, "aid").unwrap_or_default();
+                                    if cur.trim() != aid.as_str() {
+                                        let _ = api.set_property_string(handle, "aid", aid);
+                                    }
+                                }
+                                if let Some(ref sid) = restore.sid {
+                                    let cur = api.get_property_string(handle, "sid").unwrap_or_default();
+                                    if cur.trim() != sid.as_str() {
+                                        let _ = api.set_property_string(handle, "sid", sid);
+                                    }
+                                }
+                                if let Some(p) = restore.pause {
+                                    let _ = api.set_property_flag(handle, "pause", p);
+                                }
+                            }
+                        }
+                    }
                     if let Ok(mut snap) = snapshot.lock() {
                         unsafe {
                             refresh_snapshot(&api, handle, &mut snap);
                         }
                         snap.error = None;
+                        snap.url_expired = false;
+                        if event_id == MPV_EVENT_FILE_LOADED {
+                            snap.last_http_status = None;
+                            last_http_err = None;
+                        }
                         snap.file_loaded =
                             event_id == MPV_EVENT_FILE_LOADED || snap.file_loaded;
                         emit_state(&app, &snap);
@@ -1114,7 +1732,11 @@ pub fn main_window_hwnd(app: &AppHandle) -> Result<isize, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_seek, clamp_speed, guard_command_args, guard_property_name};
+    use super::{
+        clamp_render_dimensions, clamp_seek, clamp_speed, detect_http_auth_error,
+        guard_command_args, guard_property_name, sanitize_http_header_field,
+        validate_hls_bitrate,
+    };
 
     #[test]
     fn speed_clamps_to_product_range() {
@@ -1258,5 +1880,77 @@ mod tests {
             guard_command_args(&[]).unwrap_err(),
             "command args are empty"
         );
+    }
+
+    #[test]
+    fn hls_bitrate_validation_accepts_modes_and_positive_bps() {
+        assert_eq!(validate_hls_bitrate("no").unwrap(), "no");
+        assert_eq!(validate_hls_bitrate("MAX").unwrap(), "max");
+        assert_eq!(validate_hls_bitrate(" min ").unwrap(), "min");
+        assert_eq!(validate_hls_bitrate("4500000").unwrap(), "4500000");
+        assert!(validate_hls_bitrate("").is_err());
+        assert!(validate_hls_bitrate("0").is_err());
+        assert!(validate_hls_bitrate("-1000").is_err());
+        assert!(validate_hls_bitrate("4.5e6").is_err());
+        assert!(validate_hls_bitrate("no,vo=libmpv").is_err());
+    }
+
+    #[test]
+    fn clamp_render_dimensions_preserves_aspect_and_even_bounds() {
+        // 16:9 1440p → 1080p
+        assert_eq!(clamp_render_dimensions(2560, 1440, 1920, 1080), (1920, 1080));
+        // 16:9 4K → 1080p
+        assert_eq!(clamp_render_dimensions(3840, 2160, 1920, 1080), (1920, 1080));
+        // 16:10 1440p → capped by height 1080, width preserved proportionally (1728)
+        assert_eq!(clamp_render_dimensions(2560, 1600, 1920, 1080), (1728, 1080));
+        // PiP smaller than cap stays untouched
+        assert_eq!(clamp_render_dimensions(480, 270, 1920, 1080), (480, 270));
+        // Odd inputs round to even numbers >= 2
+        let (w, h) = clamp_render_dimensions(1001, 501, 1920, 1080);
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w >= 2 && h >= 2);
+        // Degenerate inputs clamp cleanly
+        assert_eq!(clamp_render_dimensions(0, -10, 1920, 1080), (2, 2));
+    }
+
+    #[test]
+    fn detects_http_401_and_403_from_mpv_logs() {
+        assert_eq!(
+            detect_http_auth_error("ffmpeg", "https: HTTP error 403 Forbidden"),
+            Some(403)
+        );
+        assert_eq!(
+            detect_http_auth_error("hls", "Server returned 403 Forbidden (access denied)"),
+            Some(403)
+        );
+        assert_eq!(
+            detect_http_auth_error("http", "HTTP error 401 Unauthorized"),
+            Some(401)
+        );
+        assert_eq!(
+            detect_http_auth_error("ffmpeg", "Forbidden"),
+            Some(403)
+        );
+        // Unrelated prefixes and timestamps/numbers must not false-trigger
+        assert_eq!(detect_http_auth_error("cplayer", "position 403.0"), None);
+        assert_eq!(
+            detect_http_auth_error("ffmpeg", "buffering 4030 ms remaining"),
+            None
+        );
+        assert_eq!(
+            detect_http_auth_error("ffmpeg", "Failed to open segment 12 (503)"),
+            None
+        );
+    }
+
+    #[test]
+    fn sanitizes_http_header_fields_against_crlf() {
+        assert_eq!(
+            sanitize_http_header_field("Authorization: Bearer abc"),
+            Some("Authorization: Bearer abc".to_string())
+        );
+        assert_eq!(sanitize_http_header_field("X-Test: a\r\nInjected: b"), None);
+        assert_eq!(sanitize_http_header_field("   "), None);
     }
 }

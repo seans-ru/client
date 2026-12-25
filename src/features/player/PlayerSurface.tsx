@@ -8,7 +8,7 @@
  * chrome (transport, keyboard, sidecar, progressive toasts).
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { Button, ErrorState, Spinner } from "../../design/primitives";
 import { CreditsPopup } from "../theintrodb/CreditsPopup";
@@ -16,9 +16,11 @@ import { SkipButtons } from "../theintrodb/SegmentChrome";
 import { EMPTY_BUNDLE } from "../theintrodb/types";
 import type { TheIntroDbBundle } from "../theintrodb/types";
 import { useSegmentChrome } from "../theintrodb/useSegmentChrome";
+import { chromeControl } from "./extensions/chromeControl";
+import { pipPresentation } from "./extensions/pipPresentation";
 import { EpisodePicker } from "./EpisodePicker";
 import { PanelIcon, PlayerControls } from "./PlayerControls";
-import { CanvasVideoRenderer, FrameStream } from "./frameSink";
+import { CanvasVideoRenderer, FrameStream, clampCanvasRenderSize } from "./frameSink";
 import { frameHub } from "./extensions/frameHub";
 import { PlayerSlot } from "./extensions/slots";
 import { playerFramesUrl } from "./playerApi";
@@ -38,8 +40,12 @@ import {
 } from "./progressiveHelpers";
 import type { PlaybackAudioOption } from "./usePlayback";
 import type { UsePlayerState } from "./usePlayer";
-import type { PlaybackEpisode } from "../../api/playback";
-import type { PlaybackSeasonGroup } from "../../api/playback";
+import type {
+  PlaybackEpisode,
+  PlaybackHlsVariant,
+  PlaybackSeasonGroup,
+  PlaybackSubtitleTrack,
+} from "../../api/playback";
 
 /** localStorage key: sidecar rail visibility (`"0"` = collapsed). */
 const SIDECAR_PREF_KEY = "seans.player.sidecar";
@@ -63,6 +69,14 @@ export type PlayerSurfaceProps = {
   audioOptions?: PlaybackAudioOption[];
   selectedAudioId?: string | null;
   onSelectAudio?: (trackId: string | number) => void;
+  /** Product subtitle tracks from `/playback`. */
+  subtitleTracks?: PlaybackSubtitleTrack[];
+  selectedSubtitleId?: string | null;
+  onSelectSubtitleTrack?: (track: PlaybackSubtitleTrack) => void;
+  /** HLS quality variants and selection. */
+  hlsVariants?: PlaybackHlsVariant[];
+  hlsBitrate?: string;
+  onSetHlsBitrate?: (bitrate: string) => void;
   /** Series catalog for the sidecar episode list. */
   seasonGroups?: PlaybackSeasonGroup[];
   currentFileId?: string | number | null;
@@ -86,6 +100,12 @@ export function PlayerSurface({
   audioOptions,
   selectedAudioId,
   onSelectAudio,
+  subtitleTracks,
+  selectedSubtitleId,
+  onSelectSubtitleTrack,
+  hlsVariants,
+  hlsBitrate,
+  onSetHlsBitrate,
   seasonGroups,
   currentFileId,
   onSelectEpisode,
@@ -98,7 +118,32 @@ export function PlayerSurface({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   /** DOM node of the overlay layer — portal target for the settings panel. */
   const [overlayEl, setOverlayEl] = useState<HTMLElement | null>(null);
+  /** Overlay transport strip; its height offsets the popup layer. */
+  const [transportAnchor, setTransportAnchor] = useState<HTMLDivElement | null>(null);
   const fullscreen = snapshot.fullscreen;
+  const pipActive = useSyncExternalStore(pipPresentation.subscribe, pipPresentation.isActive);
+
+  // Popups float just above the overlay transport; the progressive hint row
+  // changes its height, so measure it instead of hardcoding.
+  useEffect(() => {
+    if (!transportAnchor) return;
+    const root = surfaceRef.current;
+    const apply = () => {
+      root?.style.setProperty(
+        "--player-transport-h",
+        `${transportAnchor.offsetHeight}px`,
+      );
+    };
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(transportAnchor);
+    return () => observer.disconnect();
+  }, [transportAnchor]);
+  /** Idle-hide state driven by extensions via `ctx.ui.setChromeHidden`. */
+  const chromeHidden = useSyncExternalStore(
+    chromeControl.subscribe,
+    chromeControl.isHidden,
+  );
 
   // The picker is a switcher: one playable item (a film) has nothing to
   // choose — keep the rail empty instead of listing the file itself.
@@ -131,6 +176,7 @@ export function PlayerSurface({
   // Paint the offscreen mpv frames into the canvas (frame-stream player).
   // The canvas is plain DOM — popups overlay it with normal z-index.
   useEffect(() => {
+    if (pipActive) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const renderer = new CanvasVideoRenderer(canvas);
@@ -151,25 +197,40 @@ export function PlayerSurface({
     return () => {
       cancelled = true;
       stream.close();
-      frameHub.reset();
       renderer.destroy();
     };
-  }, []);
+  }, [pipActive]);
 
-  // Size the offscreen render target to the DOM video area (physical px).
-  // The canvas fills the same box, so frames map 1:1 onto it.
+  // При временной передаче изображения PiP подписки расширений сохраняются.
+  useEffect(() => () => frameHub.reset(), []);
+
+  // Size the offscreen render target to the DOM video area (physical px),
+  // capping DPR at 1.5 and uniformly clamping to 1920x1080 while pausing
+  // main-window sync whenever PiP owns the smaller FBO.
   useEffect(() => {
+    if (pipActive) return;
     const el = videoAreaRef.current;
+    const canvas = canvasRef.current;
     if (!el) return;
     const sync = () => {
+      if (pipPresentation.isActive()) return;
       const rect = el.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
-      const dpr = window.devicePixelRatio || 1;
+      const rawDpr = window.devicePixelRatio || 1;
+      const clamped = clampCanvasRenderSize(rect.width, rect.height, rawDpr, 2.0, 1920, 1080);
+      if (canvas) {
+        // Keep canvas backing dimensions 1:1 with the libmpv FBO so WebGL never
+        // introduces a redundant bilinear resample pass before compositing.
+        if (canvas.width !== clamped.width || canvas.height !== clamped.height) {
+          canvas.width = clamped.width;
+          canvas.height = clamped.height;
+        }
+      }
       void player.syncSize({
         x: 0,
         y: 0,
-        width: rect.width * dpr,
-        height: rect.height * dpr,
+        width: clamped.width,
+        height: clamped.height,
       });
     };
     sync();
@@ -183,7 +244,7 @@ export function PlayerSurface({
       observer.disconnect();
       window.removeEventListener("resize", sync);
     };
-  }, [player.syncSize, fullscreen, showSidecar]);
+  }, [player.syncSize, fullscreen, showSidecar, pipActive]);
 
   const togglePause = useCallback(() => {
     void player.togglePause();
@@ -244,6 +305,7 @@ export function PlayerSurface({
 
   // Keyboard: Space / ← / → / ↑ / ↓ / F / M.
   useEffect(() => {
+    if (pipActive) return;
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
@@ -291,10 +353,19 @@ export function PlayerSurface({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [player, snapshot, togglePause, seekTo]);
+  }, [player, snapshot, togglePause, seekTo, pipActive]);
 
   let statusNode: ReactNode = null;
-  if (phase === "loading") {
+  if (pipActive) {
+    statusNode = (
+      <div className="player-surface-status" role="status">
+        <p>Видео открыто в мини-плеере</p>
+        <Button variant="ghost" size="sm" onClick={pipPresentation.returnToMain}>
+          Вернуть в основной плеер
+        </Button>
+      </div>
+    );
+  } else if (phase === "loading") {
     statusNode = (
       <div className="player-surface-status">
         <Spinner label="Загрузка плеера…" />
@@ -329,7 +400,7 @@ export function PlayerSurface({
 
   return (
     <div
-      className={`player-surface${fullscreen ? " player-surface-fullscreen" : ""}`}
+      className={`player-surface${fullscreen ? " player-surface-fullscreen" : ""}${chromeHidden ? " player-chrome-hidden" : ""}${pipActive ? " player-pip-suspended" : ""}`}
       ref={surfaceRef}
     >
       <div className="player-stage">
@@ -381,47 +452,55 @@ export function PlayerSurface({
         </div>
 
         {statusNode ? null : (
-          <PlayerControls
-            snapshot={snapshot}
-            onSeek={seekTo}
-            onTogglePause={togglePause}
-            onSetSpeed={(speed) => {
-              void player.setSpeed(clampSpeed(speed));
-            }}
-            onSetVolume={(volume) => {
-              void player.setVolume(volume);
-            }}
-            onToggleMute={() => {
-              void player.setMute(!snapshot.mute);
-            }}
-            onSetAudioTrack={(id) => {
-              void player.setAudioTrack(id);
-              void player.refreshTracks();
-            }}
-            onSetSubtitleTrack={(id) => {
-              void player.setSubtitleTrack(id);
-              void player.refreshTracks();
-            }}
-            onToggleFullscreen={() => {
-              void player.setFullscreen(!snapshot.fullscreen);
-            }}
-            markers={chrome.markers}
-            chapters={chrome.markers}
-            onSeekChapter={seekTo}
-            mode={mode}
-            progress={progress}
-            limit={limit}
-            onBlockedSeek={onBlockedSeek}
-            audioOptions={audioOptions}
-            selectedAudioId={selectedAudioId}
-            onSelectPlaybackAudio={(trackId) => {
-              onSelectAudio?.(trackId);
-            }}
-            settingsOverlayEl={overlayEl}
-            sidecarAvailable={sidecarAvailable}
-            sidecarOpen={sidecarOpen}
-            onToggleSidecar={toggleSidecar}
-          />
+          <div className="player-transport-anchor" ref={setTransportAnchor}>
+            <PlayerControls
+              snapshot={snapshot}
+              onSeek={seekTo}
+              onTogglePause={togglePause}
+              onSetSpeed={(speed) => {
+                void player.setSpeed(clampSpeed(speed));
+              }}
+              onSetVolume={(volume) => {
+                void player.setVolume(volume);
+              }}
+              onToggleMute={() => {
+                void player.setMute(!snapshot.mute);
+              }}
+              onSetAudioTrack={(id) => {
+                void player.setAudioTrack(id);
+                void player.refreshTracks();
+              }}
+              onSetSubtitleTrack={(id) => {
+                void player.setSubtitleTrack(id);
+                void player.refreshTracks();
+              }}
+              onToggleFullscreen={() => {
+                void player.setFullscreen(!snapshot.fullscreen);
+              }}
+              markers={chrome.markers}
+              chapters={chrome.markers}
+              onSeekChapter={seekTo}
+              mode={mode}
+              progress={progress}
+              limit={limit}
+              onBlockedSeek={onBlockedSeek}
+              audioOptions={audioOptions}
+              selectedAudioId={selectedAudioId}
+              onSelectPlaybackAudio={(trackId) => {
+                onSelectAudio?.(trackId);
+              }}
+              subtitleTracks={subtitleTracks}
+              selectedSubtitleId={selectedSubtitleId}
+              onSelectPlaybackSubtitle={onSelectSubtitleTrack}
+              hlsVariants={hlsVariants}
+              hlsBitrate={hlsBitrate}
+              onSetHlsBitrate={onSetHlsBitrate}
+              settingsOverlayEl={overlayEl}
+              sidecarAvailable={sidecarAvailable}
+              sidecarOpen={sidecarOpen}
+              onToggleSidecar={toggleSidecar}
+            />
+          </div>
         )}
       </div>
 

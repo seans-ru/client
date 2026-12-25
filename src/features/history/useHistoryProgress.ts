@@ -16,7 +16,14 @@ export type HistoryProgressSnapshot = {
 };
 
 export type UseHistoryProgressOptions = {
-  taskFileId: string | number;
+  /** Legacy task_file_id (optional when `episodeId` is provided). */
+  taskFileId?: string | number | null;
+  /** Stable `media_episodes.id` for HLS catalog content. */
+  episodeId?: string | null;
+  /** Stable HLS asset/source id. */
+  sourceId?: string | null;
+  /** Media item id hint. */
+  mediaId?: string | number | null;
   /** Disable tracking (room mode). Default true. */
   enabled?: boolean;
   /** Injectable clock for tests. */
@@ -50,7 +57,15 @@ function isMeaningful(s: HistoryProgressSnapshot): boolean {
 export function useHistoryProgress(
   options: UseHistoryProgressOptions,
 ): UseHistoryProgressResult {
-  const { taskFileId, enabled = true, now, save } = options;
+  const {
+    taskFileId = null,
+    episodeId = null,
+    sourceId = null,
+    mediaId = null,
+    enabled = true,
+    now,
+    save,
+  } = options;
 
   const throttle = useMemo(
     () => createHistoryThrottle(now ? { now } : {}),
@@ -58,8 +73,8 @@ export function useHistoryProgress(
   );
   const saveRef = useRef(save);
   saveRef.current = save;
-  const taskFileIdRef = useRef(taskFileId);
-  taskFileIdRef.current = taskFileId;
+  const targetRef = useRef({ taskFileId, episodeId, sourceId, mediaId });
+  targetRef.current = { taskFileId, episodeId, sourceId, mediaId };
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
 
@@ -69,21 +84,38 @@ export function useHistoryProgress(
   /** One forced save once the completed threshold is crossed (near end). */
   const completedSentRef = useRef(false);
 
-  const persist = useCallback(
-    (snapshot: HistoryProgressSnapshot) => {
-      dirtyRef.current = false;
-      const payload: HistoryWritePayload = {
-        taskFileId: taskFileIdRef.current,
+  const buildPayload = useCallback(
+    (snapshot: HistoryProgressSnapshot): HistoryWritePayload | null => {
+      const cur = targetRef.current;
+      if (!cur.episodeId && cur.taskFileId == null) return null;
+      return {
+        // Backend `HistoryUpsertRequest` requires exactly one of `episode_id` or `task_file_id`.
+        ...(cur.episodeId
+          ? { episodeId: cur.episodeId }
+          : cur.taskFileId != null && cur.taskFileId !== ""
+            ? { taskFileId: cur.taskFileId }
+            : {}),
+        ...(cur.sourceId ? { sourceId: cur.sourceId } : {}),
+        ...(cur.mediaId != null && cur.mediaId !== "" ? { mediaId: cur.mediaId } : {}),
         positionSec: snapshot.positionSec,
         durationSec: snapshot.durationSec,
       };
+    },
+    [],
+  );
+
+  const persist = useCallback(
+    (snapshot: HistoryProgressSnapshot) => {
+      const payload = buildPayload(snapshot);
+      if (!payload) return;
+      dirtyRef.current = false;
       const run = saveRef.current ?? putHistory;
       void Promise.resolve(run(payload)).catch(() => {
         // Best-effort: a failed save retries on the next tick / flush.
         dirtyRef.current = true;
       });
     },
-    [],
+    [buildPayload],
   );
 
   const track = useCallback(
@@ -138,14 +170,14 @@ export function useHistoryProgress(
     [persist, throttle],
   );
 
-  // New file id: drop cadence / completion state from the previous title.
+  // New target id: drop cadence / completion state from the previous title.
   useEffect(() => {
     throttle.reset();
     lastRef.current = null;
     prevPausedRef.current = null;
     dirtyRef.current = false;
     completedSentRef.current = false;
-  }, [taskFileId, throttle]);
+  }, [taskFileId, episodeId, throttle]);
 
   // Final save on unmount (route leave / player destroy) when progress moved.
   useEffect(() => {
@@ -153,8 +185,16 @@ export function useHistoryProgress(
       if (!enabledRef.current) return;
       const last = lastRef.current;
       if (!last || !dirtyRef.current) return;
+      const cur = targetRef.current;
+      if (!cur.episodeId && cur.taskFileId == null) return;
       const payload: HistoryWritePayload = {
-        taskFileId: taskFileIdRef.current,
+        ...(cur.episodeId
+          ? { episodeId: cur.episodeId }
+          : cur.taskFileId != null && cur.taskFileId !== ""
+            ? { taskFileId: cur.taskFileId }
+            : {}),
+        ...(cur.sourceId ? { sourceId: cur.sourceId } : {}),
+        ...(cur.mediaId != null && cur.mediaId !== "" ? { mediaId: cur.mediaId } : {}),
         positionSec: last.positionSec,
         durationSec: last.durationSec,
       };

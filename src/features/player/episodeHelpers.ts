@@ -125,6 +125,38 @@ export function findEpisodeById(
   return catalogEpisodes(catalog).find((ep) => String(ep.id) === key) ?? null;
 }
 
+/**
+ * Find the current episode in `catalog` by stable `episodeId`, legacy `fileId`,
+ * or `(season, episode)` fallback.
+ */
+export function findCurrentEpisode(
+  catalog: PlaybackCatalog | null | undefined,
+  target: {
+    episodeId?: string | null;
+    fileId?: string | number | null;
+    season?: number | null;
+    episode?: number | null;
+  },
+): PlaybackEpisode | null {
+  if (!catalog) return null;
+  if (target.episodeId) {
+    const byEp = findEpisodeById(catalog, target.episodeId);
+    if (byEp) return byEp;
+  }
+  if (target.fileId !== undefined && target.fileId !== null && String(target.fileId) !== "") {
+    const byFile = findEpisodeById(catalog, target.fileId);
+    if (byFile) return byFile;
+  }
+  if (target.season != null && target.episode != null) {
+    return (
+      catalogEpisodes(catalog).find(
+        (ep) => ep.season === target.season && ep.episode === target.episode,
+      ) ?? null
+    );
+  }
+  return null;
+}
+
 /** Next playable episode after `fileId` (catalog order). */
 export function nextPlayableEpisode(
   catalog: PlaybackCatalog | null | undefined,
@@ -133,6 +165,37 @@ export function nextPlayableEpisode(
   const list = catalogEpisodes(catalog);
   const idx = list.findIndex((ep) => String(ep.id) === String(fileId));
   if (idx < 0) return null;
+  for (let i = idx + 1; i < list.length; i += 1) {
+    if (isEpisodePlayable(list[i])) return list[i];
+  }
+  return null;
+}
+
+/**
+ * Next playable episode using `episodeId`, `fileId`, or `(season, episode)`
+ * without requiring `/api/library`.
+ */
+export function nextPlayableEpisodeForTarget(
+  catalog: PlaybackCatalog | null | undefined,
+  target: {
+    episodeId?: string | null;
+    fileId?: string | number | null;
+    season?: number | null;
+    episode?: number | null;
+  },
+): PlaybackEpisode | null {
+  const list = catalogEpisodes(catalog);
+  if (list.length === 0) return null;
+  const current = findCurrentEpisode(catalog, target);
+  let idx = current ? list.findIndex((ep) => String(ep.id) === String(current.id)) : -1;
+  if (idx < 0) {
+    const season = target.season ?? 0;
+    const episode = target.episode ?? 0;
+    idx = list.findIndex(
+      (ep) => ep.season > season || (ep.season === season && ep.episode > episode),
+    );
+    if (idx < 0) return null;
+  }
   for (let i = idx + 1; i < list.length; i += 1) {
     if (isEpisodePlayable(list[i])) return list[i];
   }

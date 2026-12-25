@@ -5,7 +5,8 @@
  * PlayerScreen and HistoryScreen share one source of truth.
  */
 
-import type { HistoryListItem, HistoryResponse, LibraryItem } from "../../api/types";
+import type { ApiId, HistoryListItem, HistoryResponse, LibraryItem } from "../../api/types";
+import { fileBaseName } from "../library/libraryHelpers";
 import { isPlaybackCompleted } from "./historyThrottle";
 
 /**
@@ -39,7 +40,28 @@ export function findHistoryForFile(
 ): HistoryResponse | null {
   const key = String(taskFileId);
   for (const entry of list) {
-    if (String(entry.task_file_id) === key) return entry;
+    if (entry.task_file_id != null && String(entry.task_file_id) === key) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+/** Find a history row by stable `episode_id` or legacy `task_file_id`. */
+export function findHistoryForTarget(
+  list: readonly HistoryResponse[],
+  target: { episodeId?: string | null; taskFileId?: string | number | null },
+): HistoryResponse | null {
+  if (target.episodeId) {
+    const epKey = String(target.episodeId);
+    for (const entry of list) {
+      if (entry.episode_id && String(entry.episode_id) === epKey) {
+        return entry;
+      }
+    }
+  }
+  if (target.taskFileId !== undefined && target.taskFileId !== null) {
+    return findHistoryForFile(list, target.taskFileId);
   }
   return null;
 }
@@ -114,6 +136,61 @@ export function buildFileTitleMap(
     }
   }
   return map;
+}
+
+/**
+ * Build a human-readable display label directly from a `GET /api/history` row
+ * (`media.title`, `season`/`episode`, and `file.path`) without touching
+ * `GET /api/library`.
+ */
+export function formatHistoryEntryTitle(entry: HistoryListItem): string {
+  const mediaTitle = String(entry.media?.title ?? "").trim();
+  const season =
+    typeof entry.season === "number" && Number.isFinite(entry.season) && entry.season > 0
+      ? Math.trunc(entry.season)
+      : null;
+  const episode =
+    typeof entry.episode === "number" && Number.isFinite(entry.episode) && entry.episode > 0
+      ? Math.trunc(entry.episode)
+      : null;
+  const rawPath = String(entry.file?.path ?? "").trim();
+  const fileLabel = rawPath ? fileBaseName(rawPath) : "";
+  const epLabel =
+    season != null && episode != null
+      ? `Сезон ${season} · Серия ${episode}`
+      : episode != null
+        ? `Серия ${episode}`
+        : season != null
+          ? `Сезон ${season}`
+          : "";
+
+  const parts: string[] = [];
+  if (mediaTitle) parts.push(mediaTitle);
+  if (epLabel) parts.push(epLabel);
+  else if (fileLabel && fileLabel !== mediaTitle) parts.push(fileLabel);
+  if (parts.length > 0) return parts.join(" · ");
+  if (entry.task_file_id != null) return historyFileFallback(entry.task_file_id);
+  if (entry.episode_id) return `Серия ${entry.episode_id}`;
+  return `Запись #${entry.id}`;
+}
+
+/** Target identifiers extracted from a history row for player navigation. */
+export function historyItemTarget(entry: HistoryListItem): {
+  mediaId: ApiId | null;
+  episodeId: string | null;
+  sourceId: string | null;
+  legacyFileId: ApiId | null;
+  season: number | null;
+  episode: number | null;
+} {
+  return {
+    mediaId: entry.media?.id ?? null,
+    episodeId: entry.episode_id ?? null,
+    sourceId: entry.source_id ?? null,
+    legacyFileId: entry.task_file_id ?? null,
+    season: entry.season ?? null,
+    episode: entry.episode ?? null,
+  };
 }
 
 /**

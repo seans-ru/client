@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
+import { AdminStudioScreen } from "./screens/AdminStudioScreen";
+import { CatalogScreen } from "./screens/CatalogScreen";
 import { HomeScreen } from "./screens/HomeScreen";
 import { LibraryScreen } from "./screens/LibraryScreen";
 import { LoginScreen } from "./screens/LoginScreen";
@@ -11,8 +13,8 @@ import { parseDeepLink } from "./lib/deepLink";
 import {
   getCurrentHashRoute,
   matchMediaRoute,
-  matchPlayerRoute,
   matchRoomRoute,
+  parsePlayerRoute,
   resolveLegacyRoute,
   resolveRoute,
   ROUTES,
@@ -22,6 +24,7 @@ import { AuthProvider, useAuth } from "./features/auth";
 import type { AuthCallbackDetail } from "./features/auth";
 import { useDiscordJoin } from "./features/discord";
 import { UpdaterProvider } from "./features/updater";
+import { NetworkPanel } from "./features/debug/NetworkPanel";
 import { LoadingSlot } from "./design/slots";
 import { AppShell } from "./design/AppShell";
 
@@ -72,11 +75,20 @@ function renderScreen(route: string): ReactNode {
   const mediaId = matchMediaRoute(route);
   if (mediaId) return <MediaScreen id={mediaId} />;
 
-  const fileId = matchPlayerRoute(route);
-  if (fileId) return <PlayerScreen fileId={fileId} />;
+  const playerRoute = parsePlayerRoute(route);
+  if (playerRoute) {
+    return (
+      <PlayerScreen
+        fileId={playerRoute.id}
+        routeKind={playerRoute.kind}
+      />
+    );
+  }
 
+  if (route === ROUTES.catalog) return <CatalogScreen />;
   if (route === ROUTES.library) return <LibraryScreen />;
   if (route === ROUTES.settings) return <SettingsScreen />;
+  if (route === ROUTES.admin) return <AdminStudioScreen />;
 
   return <HomeScreen />;
 }
@@ -95,7 +107,9 @@ function renderScreen(route: string): ReactNode {
  */
 function Router() {
   const route = useHashRoute();
-  const { status } = useAuth();
+  const { status, user } = useAuth();
+  const isAdminRoute = route === ROUTES.admin;
+  const canAccessAdmin = user?.is_admin === true;
 
   useEffect(() => {
     const legacy = resolveLegacyRoute(route);
@@ -107,18 +121,22 @@ function Router() {
       // Keep the destination (e.g. a shared room link) across the login step.
       stashPendingRoute(route);
       navigate(ROUTES.login);
+      return;
     }
-  }, [status, route]);
+    if (status === "authenticated" && isAdminRoute && !canAccessAdmin) {
+      navigate(ROUTES.home);
+    }
+  }, [status, route, isAdminRoute, canAccessAdmin]);
 
   if (status === "loading") {
-    return <LoadingSlot label="Проверка сессии…" />;
+    return <LoadingSlot label="Проверка сессии…" logo />;
   }
 
   if (route === ROUTES.login) return <LoginScreen />;
 
-  if (status === "anonymous") {
-    // Redirect effect above sends the user to login; avoid flashing home.
-    return <LoadingSlot label="Проверка сессии…" />;
+  if (status === "anonymous" || (isAdminRoute && !canAccessAdmin)) {
+    // Redirect effect above sends the user to login/home; avoid flashing gated screens.
+    return <LoadingSlot label="Проверка сессии…" logo />;
   }
 
   return <AppShell route={route}>{renderScreen(route)}</AppShell>;
@@ -165,6 +183,7 @@ function Shell() {
   return (
     <div className="app">
       <Router />
+      <NetworkPanel />
     </div>
   );
 }

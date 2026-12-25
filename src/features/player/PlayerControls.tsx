@@ -15,6 +15,10 @@ import type { PointerEvent as ReactPointerEvent, RefObject } from "react";
 import { SeekMarkers } from "../theintrodb/SegmentChrome";
 import type { SegmentMarker } from "../theintrodb/types";
 import type { PlaybackAudioOption } from "./usePlayback";
+import type {
+  PlaybackHlsVariant,
+  PlaybackSubtitleTrack,
+} from "../../api/playback";
 import {
   formatTime,
   formatTrackLabel,
@@ -31,6 +35,11 @@ import {
   formatSeekableUntil,
   seekableRailRatio,
 } from "./progressiveHelpers";
+import {
+  DEFAULT_HLS_QUALITY,
+  findHlsVariantByKey,
+  sortHlsVariantsDesc,
+} from "./audioTrackHelpers";
 import { PlayerSlot } from "./extensions/slots";
 
 export type PlayerControlsProps = {
@@ -62,6 +71,18 @@ export type PlayerControlsProps = {
   selectedAudioId?: string | null;
   /** Playback-level audio change (persists preference). */
   onSelectPlaybackAudio?: (trackId: string | number) => void;
+  /** Product subtitle tracks from `/playback` (merged with mpv sub tracks). */
+  subtitleTracks?: PlaybackSubtitleTrack[];
+  /** Selected playback subtitle id (stringified). */
+  selectedSubtitleId?: string | null;
+  /** Playback-level subtitle change (resolves mpv `sid`). */
+  onSelectPlaybackSubtitle?: (track: PlaybackSubtitleTrack) => void;
+  /** HLS video quality variants from `playback.hls.variants`. */
+  hlsVariants?: PlaybackHlsVariant[];
+  /** Active `hls-bitrate` setting (`"no"` = ABR or bps string). */
+  hlsBitrate?: string;
+  /** Switch HLS video quality (`"no"` or variant bandwidth bps string). */
+  onSetHlsBitrate?: (bitrate: string) => void;
   /** Overlay layer node — the settings panel must render there (mpv HWND). */
   settingsOverlayEl?: HTMLElement | null;
   /** Sidecar rail toggle (hidden when the rail has no content). */
@@ -256,6 +277,15 @@ export function PanelIcon() {
 
 /* ---------------------------------------------------------- settings menu */
 
+function formatSubtitleOptionLabel(track: PlaybackSubtitleTrack): string {
+  const base =
+    String(track.title ?? track.label ?? "").trim() ||
+    String(track.language ?? "").trim().toUpperCase() ||
+    `Субтитры ${String(track.id)}`;
+  const fmt = String(track.format ?? "").trim().toLowerCase();
+  return fmt && !base.toLowerCase().includes(fmt) ? `${base} (${fmt})` : base;
+}
+
 function SettingsMenu({
   snapshot,
   onSetSpeed,
@@ -268,6 +298,12 @@ function SettingsMenu({
   audioOptions,
   selectedAudioId,
   onSelectPlaybackAudio,
+  subtitleTracks,
+  selectedSubtitleId,
+  onSelectPlaybackSubtitle,
+  hlsVariants,
+  hlsBitrate = "no",
+  onSetHlsBitrate,
   chapters,
   onSeekChapter,
   overlayEl,
@@ -283,6 +319,12 @@ function SettingsMenu({
   audioOptions?: PlaybackAudioOption[];
   selectedAudioId?: string | null;
   onSelectPlaybackAudio?: (trackId: string | number) => void;
+  subtitleTracks?: PlaybackSubtitleTrack[];
+  selectedSubtitleId?: string | null;
+  onSelectPlaybackSubtitle?: (track: PlaybackSubtitleTrack) => void;
+  hlsVariants?: PlaybackHlsVariant[];
+  hlsBitrate?: string;
+  onSetHlsBitrate?: (bitrate: string) => void;
   chapters?: SegmentMarker[];
   onSeekChapter?: (seconds: number) => void;
   /** Overlay layer node: the panel must live there to stay visible (mpv HWND). */
@@ -315,6 +357,24 @@ function SettingsMenu({
 
   const productAudio = audioOptions && audioOptions.length > 0;
   const productSelected = selectedAudioId ?? String(audioOptions?.[0]?.track.id ?? "");
+  const productSubs = subtitleTracks && subtitleTracks.length > 0;
+  const showQuality =
+    Boolean(onSetHlsBitrate) && Array.isArray(hlsVariants) && hlsVariants.length > 1;
+  const selectedQuality = String(hlsBitrate || DEFAULT_HLS_QUALITY).trim();
+  const isAutoMaxQuality =
+    !selectedQuality ||
+    selectedQuality.toLowerCase() === "max" ||
+    selectedQuality.toLowerCase() === "no";
+  const sortedVariants = sortHlsVariantsDesc(hlsVariants);
+  const activeBitrate = String(snapshot.hls_bitrate || selectedQuality || DEFAULT_HLS_QUALITY).trim();
+  const liveResolution =
+    snapshot.video_w > 0 && snapshot.video_h > 0
+      ? `${snapshot.video_w}×${snapshot.video_h}`
+      : null;
+  const matchedSelectedVariant = isAutoMaxQuality
+    ? null
+    : findHlsVariantByKey(selectedQuality, sortedVariants) ??
+      findHlsVariantByKey(activeBitrate, sortedVariants);
 
   const panel = (
     <div
@@ -323,6 +383,60 @@ function SettingsMenu({
       ref={panelRef}
       onClick={(event) => event.stopPropagation()}
     >
+          {showQuality ? (
+            <section>
+              <h4 className="player-menu-title">
+                Качество{liveResolution ? ` · ${liveResolution}` : ""}
+              </h4>
+              <div className="player-menu-list">
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isAutoMaxQuality}
+                  className={`player-menu-item${isAutoMaxQuality ? " player-menu-item-active" : ""}`}
+                  onClick={() => onSetHlsBitrate?.(DEFAULT_HLS_QUALITY)}
+                >
+                  <span className="player-menu-item-label">Авто (макс.)</span>
+                  {isAutoMaxQuality && liveResolution ? (
+                    <span className="player-menu-item-meta">{liveResolution}</span>
+                  ) : null}
+                </button>
+                {sortedVariants.map((variant) => {
+                  const key = variant.id || variant.label || String(variant.bandwidth);
+                  const selected =
+                    !isAutoMaxQuality &&
+                    (matchedSelectedVariant != null
+                      ? matchedSelectedVariant === variant ||
+                        (matchedSelectedVariant.id === variant.id &&
+                          matchedSelectedVariant.bandwidth === variant.bandwidth)
+                      : String(variant.bandwidth) === activeBitrate ||
+                        String(variant.bandwidth) === selectedQuality);
+                  const dimLabel =
+                    variant.width > 0 && variant.height > 0
+                      ? `${variant.width}×${variant.height}`
+                      : "";
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={`player-menu-item${selected ? " player-menu-item-active" : ""}`}
+                      onClick={() => onSetHlsBitrate?.(key)}
+                    >
+                      <span className="player-menu-item-label">{variant.label}</span>
+                      {selected && liveResolution ? (
+                        <span className="player-menu-item-meta">{liveResolution}</span>
+                      ) : dimLabel ? (
+                        <span className="player-menu-item-meta">{dimLabel}</span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+
           <section>
             <h4 className="player-menu-title">Скорость</h4>
             <div className="player-menu-row">
@@ -384,24 +498,45 @@ function SettingsMenu({
               <button
                 type="button"
                 role="menuitemradio"
-                aria-checked={selectedSub <= 0}
-                className={`player-menu-item${selectedSub <= 0 ? " player-menu-item-active" : ""}`}
+                aria-checked={selectedSub <= 0 && !selectedSubtitleId}
+                className={`player-menu-item${selectedSub <= 0 && !selectedSubtitleId ? " player-menu-item-active" : ""}`}
                 onClick={() => onSetSubtitleTrack(null)}
               >
                 Выкл
               </button>
-              {subTracks.map((track) => (
-                <button
-                  key={track.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={track.id === selectedSub}
-                  className={`player-menu-item${track.id === selectedSub ? " player-menu-item-active" : ""}`}
-                  onClick={() => onSetSubtitleTrack(track.id)}
-                >
-                  {formatTrackLabel(track)}
-                </button>
-              ))}
+              {productSubs
+                ? subtitleTracks!.map((track) => {
+                    const key = String(track.id);
+                    const active = selectedSubtitleId === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        className={`player-menu-item${active ? " player-menu-item-active" : ""}`}
+                        onClick={() =>
+                          onSelectPlaybackSubtitle
+                            ? onSelectPlaybackSubtitle(track)
+                            : onSetSubtitleTrack(track.track_index ?? track.mpv_track_id ?? null)
+                        }
+                      >
+                        {formatSubtitleOptionLabel(track)}
+                      </button>
+                    );
+                  })
+                : subTracks.map((track) => (
+                    <button
+                      key={track.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={track.id === selectedSub}
+                      className={`player-menu-item${track.id === selectedSub ? " player-menu-item-active" : ""}`}
+                      onClick={() => onSetSubtitleTrack(track.id)}
+                    >
+                      {formatTrackLabel(track)}
+                    </button>
+                  ))}
             </div>
           </section>
 
@@ -473,6 +608,12 @@ export function PlayerControls({
   audioOptions,
   selectedAudioId,
   onSelectPlaybackAudio,
+  subtitleTracks,
+  selectedSubtitleId,
+  onSelectPlaybackSubtitle,
+  hlsVariants,
+  hlsBitrate,
+  onSetHlsBitrate,
   settingsOverlayEl,
   sidecarAvailable = false,
   sidecarOpen = true,
@@ -604,6 +745,12 @@ export function PlayerControls({
           audioOptions={audioOptions}
           selectedAudioId={selectedAudioId}
           onSelectPlaybackAudio={onSelectPlaybackAudio}
+          subtitleTracks={subtitleTracks}
+          selectedSubtitleId={selectedSubtitleId}
+          onSelectPlaybackSubtitle={onSelectPlaybackSubtitle}
+          hlsVariants={hlsVariants}
+          hlsBitrate={hlsBitrate}
+          onSetHlsBitrate={onSetHlsBitrate}
           chapters={chapters}
           onSeekChapter={onSeekChapter}
           overlayEl={settingsOverlayEl}

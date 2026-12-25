@@ -1,6 +1,6 @@
 # Seans Client
 
-Native Windows desktop client for the [Seans](https://seans.tedeshi.ru) self-hosted media service.
+Native Windows desktop client for the [Seans](https://seeans.ru) self-hosted media service.
 
 Search films (Kinopoisk), pick torrent releases, stream completed files via presigned URLs, and watch together in rooms. **All video playback happens only in this client** (libmpv). The web app is catalog + account.
 
@@ -76,7 +76,7 @@ updates/0.1.47/Seans_0.1.47_x64-setup.exe[.sig]     # NSIS — update payload
 updates/0.1.47/Seans_0.1.47_x64_en-US.msi[.sig]     # MSI — fresh installs
 ```
 
-The client checks `https://seans.tedeshi.ru/updates/latest.json`
+The client checks `https://seeans.ru/updates/latest.json`
 (`src-tauri/tauri.conf.json` → `plugins.updater.endpoints`) and applies the NSIS package through the OS installer after minisign verification against `plugins.updater.pubkey`.
 
 Repository secrets the workflow needs:
@@ -89,7 +89,7 @@ Repository secrets the workflow needs:
 
 S3 target is hardcoded in the workflow: `https://s3.buckets.ru`, bucket `seans-update`, region `ru-1`, path-style. Layout: `updates/latest.json` + `updates/<version>/*`. Two provider quirks are already handled in the workflow: path-style addressing (`aws configure set default.s3.addressing_style path`) and disabled flexible checksums (`AWS_REQUEST_CHECKSUM_CALCULATION=when_required` — the API rejects `aws-chunked` CRC32 trailers with `SignatureDoesNotMatch`).
 
-Serving: the `seans.tedeshi.ru` Caddyfile in `D:\projects\tedeshi\seans` reverse-proxies `https://seans.tedeshi.ru/updates/*` → the bucket's public domain `https://0bff548e3a0fce22fa42f4e3c39da76c.bckt.ru/`. Public reads go through that domain only — the path-style API on `s3.buckets.ru` is auth-only, so no bucket policy is needed (the bucket itself is the public one; the media bucket `seans` stays private). Objects are still minisign-signed by the updater.
+Serving: the `seeans.ru` Caddyfile in `D:\projects\tedeshi\seans` reverse-proxies `https://seeans.ru/updates/*` → the bucket's public domain `https://0bff548e3a0fce22fa42f4e3c39da76c.bckt.ru/`. Public reads go through that domain only — the path-style API on `s3.buckets.ru` is auth-only, so no bucket policy is needed (the bucket itself is the public one; the media bucket `seans` stays private). Objects are still minisign-signed by the updater.
 
 Versioning: committed `version` in `tauri.conf.json` is the `0.1.x` baseline; CI overrides it per build via `tauri build --config '{"version":"0.1.<run_number>"}'`. Run numbers only grow, so every committed build is a valid update for older installs. To cut a `0.2.0` line, bump the baseline in `tauri.conf.json` + `package.json` + `src-tauri/Cargo.toml`.
 
@@ -101,20 +101,20 @@ Playback uses **in-process libmpv** (not `mpv.exe`, not a sidecar process).
 
 | | |
 |---|---|
-| DLLs | `src-tauri/resources/mpv/` at **build time** via `scripts/fetch-mpv.ps1` |
-| Ship | `bundle.resources`: `resources/mpv/*` → `mpv/` next to `seans.exe` |
-| Load | `LoadLibrary` of the local `libmpv-2.dll` only — never the network |
+| DLLs | `%LOCALAPPDATA%\ru.tedeshi.seans\mpv\` — fetched on first use (`mpv_fetch.rs`) |
+| Ship | Installer contains only `seans.exe` (~7 MB); no bundled DLLs |
+| Load | `LoadLibrary` of the local `libmpv-2.dll` only |
 | Render | mpv `wid` into a Win32 child HWND behind the WebView (overlay HTML controls) |
 | HW decode | `hwdec=auto-safe` (d3d11va / dxva2 / nvdec, soft fallback); active mode shown read-only |
 
 ```powershell
-# Once before the first `tauri dev` / `tauri build` (idempotent, -Force to refresh):
+# Dev builds only (idempotent, -Force to refresh):
 powershell -ExecutionPolicy Bypass -File scripts\fetch-mpv.ps1
 ```
 
-The script pins a shinchiro mpv-winbuild-cmp archive (URL + SHA256 in the script) and copies `libmpv-2.dll` plus its dependency DLLs into `src-tauri/resources/mpv/`. Run with `-PrintHash` to (re)compute the archive hash after a trusted download and pin it in the script. If `libmpv-2.dll` is missing at runtime the UI shows «Не найден libmpv-2.dll — пересоберите приложение с scripts/fetch-mpv.ps1» — nothing is downloaded on first launch.
+The script pins a shinchiro mpv-winbuild-cmp archive (URL + SHA256 in the script) and copies `libmpv-2.dll` plus its dependency DLLs into `src-tauri/resources/mpv/` for local development. Production installs download the same pinned archive once on first playback into `%LOCALAPPDATA%\ru.tedeshi.seans\mpv\` (SHA256-verified before install), so updates stay ~7 MB instead of ~40 MB.
 
-AV checklist: no packers, no runtime DLL fetch, nothing written/executed from `%TEMP%`, DLLs are ordinary bundled resources. See `docs/player.md` for the WID/FFI notes.
+AV checklist: no packers, pinned+verified DLL fetch, nothing executed from `%TEMP%`. See `docs/player.md` for the WID/FFI notes.
 
 ## Deep links
 
@@ -174,8 +174,8 @@ docs/               # API contract notes, compose specs, AV checklist, player.md
 
 ## API
 
-Base URL: `https://api.seans.tedeshi.ru`  
-OpenAPI: `https://api.seans.tedeshi.ru/openapi.json`  
+Base URL: `https://api.seeans.ru`  
+OpenAPI: `https://api.seeans.ru/openapi.json`  
 Auth: `Authorization: Bearer <JWT>` (stored in Windows Credential Manager via `keyring`).
 
 ## Notes

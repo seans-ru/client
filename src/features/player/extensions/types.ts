@@ -7,6 +7,7 @@
  */
 
 import type { ReactNode } from "react";
+import type { PlaybackScrubPreview } from "../../../api/playback";
 import type { PlayerSnapshot } from "../playerTypes";
 
 export type Unsubscribe = () => void;
@@ -23,7 +24,18 @@ export type PlayerUiSlot =
 export type OpenInfo = {
   url: string;
   startAt: number | null;
-  source: "vod" | "progressive" | "unknown";
+  source: "hls" | "vod" | "progressive" | "unknown";
+  mediaId?: string | null;
+  episodeId?: string | null;
+  sourceId?: string | null;
+  season?: number | null;
+  episode?: number | null;
+  /** Stable content storage key (`ep:<id>` | `src:<id>`) across URL refreshes. */
+  contentKey?: string | null;
+  /** Legacy keys (old task_file_id, old URL key) for read-through migration. */
+  legacyKeys?: string[];
+  /** Server scrub-preview sprite atlas from `/playback` (null → local fallback). */
+  scrubPreview?: PlaybackScrubPreview | null;
 };
 
 /** Stride-sampled RGB frame (`rgb.length === width * height * 3`). */
@@ -67,6 +79,8 @@ export type PlayerExtensionContext = {
   onSnapshot(cb: (s: PlayerSnapshot) => void): Unsubscribe;
   onOpen(cb: (info: OpenInfo) => void): Unsubscribe;
   onClose(cb: () => void): Unsubscribe;
+  /** Fires when refreshed `scrub_preview` atlases arrive after token refresh. */
+  onScrubPreview(cb: (preview: PlaybackScrubPreview | null) => void): Unsubscribe;
   readonly mpv: MpvBridge;
   readonly frames: {
     subscribe(
@@ -77,6 +91,9 @@ export type PlayerExtensionContext = {
   readonly ui: {
     /** Render contributes a self-contained React subtree to a chrome slot. */
     add(slot: PlayerUiSlot, render: () => ReactNode): Unsubscribe;
+    /** Hide/show the player chrome (transport + cursor over the video).
+        Visible by default; extensions restore visibility on dispose. */
+    setChromeHidden(hidden: boolean): void;
   };
   readonly storage: ExtensionStorage;
 };

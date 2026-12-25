@@ -27,6 +27,8 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 # CORS-free HTTP from the webview (history / library / search against the API).
 tauri-plugin-http = "2"
+# Native OS file/folder picker for Admin Studio (invoked directly from Rust commands).
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # JWT storage in the Windows Credential Manager (normal crate dependency).
@@ -37,6 +39,16 @@ open = "5"
 libloading = "0.8"
 # Progressive playback: fetch S3 segments for the local loopback range server.
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# High-throughput S3 & API uploads in Admin Studio (persistent TLS/HTTP2 keep-alive pool).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
+bytes = "1"
+futures-util = "0.3"
+# M7: runtime fetch of libmpv-2.dll into %LOCALAPPDATA% (no longer bundled).
+sha2 = "0.10"
+sevenz-rust = "0.6"
+# Admin Studio: extract pinned BtbN FFmpeg shared .zip (deflate via zlib-rs already in lockfile).
+zip = { version = "9.3.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Win32 child window used as the mpv `wid` render target.
 # Registry: discord-{app_id}:// launch registration for the Join button (Discord RPC).
 windows-sys = { version = "0.59", features = [

@@ -8,17 +8,20 @@ import { cancelTask, fetchTasks } from "../api/endpoints";
 import type { ApiId, TaskDetailResponse } from "../api/types";
 import { Button } from "../design/primitives";
 import { Screen } from "../design/slots";
+import { CatalogGrid, useCatalog } from "../features/catalog";
 import { useHistoryList } from "../features/history";
 import { LibraryList, useLibrary } from "../features/library";
 import {
   continueFileForItem,
   filterLibraryItems,
   formatLibraryFilter,
+  formatLibraryStatus,
   resumePositionForFile,
   watchStateForItem,
   type LibraryFilter,
 } from "../features/library/libraryHelpers";
-import { openPlayer } from "../features/player/playerNav";
+import { openPlayerTarget } from "../features/player/playerNav";
+import { ROUTES } from "../lib/routeResolver";
 
 const FILTERS: readonly LibraryFilter[] = [
   "all",
@@ -28,6 +31,7 @@ const FILTERS: readonly LibraryFilter[] = [
 ];
 
 export function LibraryScreen() {
+  const myCatalog = useCatalog({ scope: "my_library" });
   const { items, status, error, refresh } = useLibrary();
   const history = useHistoryList();
   const [filter, setFilter] = useState<LibraryFilter>("all");
@@ -79,6 +83,17 @@ export function LibraryScreen() {
     })();
   };
 
+  const handleRefreshAll = () => {
+    myCatalog.refresh();
+    refresh();
+    history.refresh();
+  };
+
+  const hasMyCatalog =
+    myCatalog.status === "loading" ||
+    myCatalog.status === "error" ||
+    myCatalog.items.length > 0;
+
   return (
     <Screen title="Библиотека">
       <p className="lede">
@@ -103,12 +118,14 @@ export function LibraryScreen() {
             );
           })}
         </div>
-        <Button variant="ghost" size="sm" onClick={() => {
-          refresh();
-          history.refresh();
-        }}>
-          Обновить
-        </Button>
+        <div className="library-toolbar-actions">
+          <a className="btn btn-secondary btn-sm" href={ROUTES.catalog}>
+            Каталог
+          </a>
+          <Button variant="ghost" size="sm" onClick={handleRefreshAll}>
+            Обновить
+          </Button>
+        </div>
       </div>
 
       {tasks.length > 0 ? (
@@ -117,7 +134,7 @@ export function LibraryScreen() {
           <ul>
             {tasks.map((task) => (
               <li key={String(task.id)}>
-                <span>{task.stage || task.status}</span>
+                <span>{formatLibraryStatus(task.stage || task.status)}</span>
                 <span className="hint">{Math.round(task.progress_pct)}%</span>
                 <Button variant="ghost" size="sm" onClick={() => handleCancelTask(task.id)}>
                   Отменить
@@ -125,6 +142,26 @@ export function LibraryScreen() {
               </li>
             ))}
           </ul>
+        </section>
+      ) : null}
+
+      {hasMyCatalog && (filter === "all" || filter === "planned") ? (
+        <section className="library-catalog-section" aria-label="Добавлено из каталога">
+          <h2>Из каталога (HLS)</h2>
+          <CatalogGrid
+            items={myCatalog.items}
+            loading={myCatalog.status === "loading"}
+            error={myCatalog.status === "error" ? myCatalog.error : null}
+            mutatingId={myCatalog.mutatingId}
+            mutateError={myCatalog.mutateError}
+            emptyTitle="В библиотеке пока пусто"
+            emptyDescription="Добавьте фильмы и сериалы из общего каталога — это не расходует квоту."
+            onRetry={myCatalog.refresh}
+            libraryMode
+            onRemoveFromLibrary={(mediaId, libraryItemId) =>
+              void myCatalog.removeFromMyLibrary(mediaId, libraryItemId)
+            }
+          />
         </section>
       ) : null}
 
@@ -144,7 +181,17 @@ export function LibraryScreen() {
                   size="sm"
                   disabled={!file}
                   onClick={() => {
-                    if (file) openPlayer(file.id, { startAt });
+                    if (file) {
+                      openPlayerTarget(
+                        {
+                          mediaId: item.media_item.id,
+                          legacyFileId: file.id,
+                          season: file.season ?? null,
+                          episode: file.episode ?? null,
+                        },
+                        { startAt },
+                      );
+                    }
                   }}
                 >
                   {item.media_item.title}

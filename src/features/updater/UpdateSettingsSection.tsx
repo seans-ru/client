@@ -5,6 +5,7 @@
 
 import { useState } from "react";
 import { Button, ProgressBar } from "../../design/primitives";
+import { formatAppVersionLabel } from "../../lib/buildInfo";
 import { formatBytes } from "../../lib/format";
 import { downloadPercent, updatePhaseLabel } from "./updatePolicy";
 import { useUpdater } from "./UpdaterProvider";
@@ -45,11 +46,13 @@ export function UpdateSettingsSection() {
 
   return (
     <div className="panel">
-      <strong>Обновления</strong>
-      <p className="hint">
-        Версия приложения: {appVersion ?? "недоступна"}.
-        {availableVersion ? ` Доступна версия ${availableVersion}.` : ""}
-      </p>
+      <div className="settings-panel-heading">
+        <strong>Обновления</strong>
+        <p className="hint">
+          Версия приложения: {formatAppVersionLabel(appVersion, import.meta.env.VITE_APP_COMMIT ?? "")}.
+          {availableVersion ? ` Доступна версия ${availableVersion}.` : ""}
+        </p>
+      </div>
       <p className="hint">Статус: {updatePhaseLabel(phase)}.</p>
       {progressLabel && phase === "downloading" ? (
         percent != null ? (

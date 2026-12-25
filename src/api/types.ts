@@ -91,9 +91,58 @@ export type TaskDetailResponse = TaskResponse & {
   updated_at?: string;
 };
 
+export type CatalogScope = "public" | "my_library" | "all";
+
+/** Title row returned by `GET /api/catalog?scope=public|my_library|all`. */
+export type CatalogItem = {
+  /** Media item id (`POST /api/library/{id}`, `#/media/{id}`). */
+  id: ApiId;
+  /** Present when `in_library === true`; used for `DELETE /api/library/{id}`. */
+  library_item_id?: ApiId | null;
+  title: string;
+  original_title?: string | null;
+  year: number | null;
+  poster_url: string | null;
+  backdrop_url?: string | null;
+  kp_type: string;
+  rating_kp: number | null;
+  in_library: boolean;
+  hls_ready: boolean;
+  max_quality: string | null;
+  has_preview: boolean;
+  available_episode_count: number;
+  is_public?: boolean;
+  source_id?: string | null;
+  first_episode_id?: string | null;
+};
+
+/** `POST /api/library/{media_item_id}` response. */
+export type LibraryAddResponse = {
+  library_item_id: ApiId | null;
+  media_item_id: ApiId;
+  status: string;
+};
+
+/** `GET /api/catalog/resolve?episode_id=&asset_id=&task_file_id=` response. */
+export type CatalogResolveResult = {
+  media_id: ApiId;
+  episode_id: string | null;
+  asset_id: string | null;
+  season: number | null;
+  episode: number | null;
+  legacy_task_file_id: ApiId | null;
+};
+
 export type HistoryResponse = {
   id: ApiId;
-  task_file_id: ApiId;
+  /** Legacy task_file_id; nullable for native HLS catalog entries keyed by `episode_id`. */
+  task_file_id: ApiId | null;
+  /** Stable `media_episodes.id` for HLS catalog content. */
+  episode_id?: string | null;
+  /** Stable HLS asset/source id. */
+  source_id?: string | null;
+  season?: number | null;
+  episode?: number | null;
   /** May arrive as number or numeric string. */
   position_sec: number;
   /** May arrive as number or numeric string. */
@@ -113,6 +162,8 @@ export type HistoryMediaSnippet = {
 export type HistoryFileSnippet = {
   id: ApiId;
   path: string;
+  season?: number | null;
+  episode?: number | null;
 };
 
 /**
@@ -185,8 +236,14 @@ export type RoomInfo = {
   id: ApiId;
   code: string;
   ws_url: string;
-  /** Library file played in the room; needed to open the player as guest. */
+  /** Library file played in the room (legacy); nullable when `episode_id` is used. */
   task_file_id?: ApiId;
+  /** Stable `media_episodes.id` for HLS watch-parties. */
+  episode_id?: string | null;
+  /** Media id hint attached to the room. */
+  media_id?: ApiId | null;
+  season?: number | null;
+  episode?: number | null;
   /** Current host user id, when the API exposes it before the first WS frame. */
   host_id?: ApiId;
 };

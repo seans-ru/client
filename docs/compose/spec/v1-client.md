@@ -47,7 +47,7 @@ docs/                      compose specs, API notes, AV checklist
 
 ### API client (M2+)
 
-- Base `https://api.seans.tedeshi.ru`, `Authorization: Bearer <JWT>`.
+- Base `https://api.seeans.ru`, `Authorization: Bearer <JWT>`.
 - Dev override: `import.meta.env.VITE_API_BASE_URL` if set.
 - `request<T>()` wrapper: JSON, typed errors `{status, message}`, **401 → clear session + emit `seans:auth-required`**.
 - Token never in localStorage/disk; only Windows Credential Manager via Rust `keyring` (`service=seans`, `user=<user_id or "session">`).
@@ -78,7 +78,7 @@ Optional fields that may appear: `MediaDetail.user_review` (`ReviewResponse \| n
 ### Auth (M2)
 
 1. Client generates one-time `state` (crypto random, 32 bytes hex), opens system browser:
-   `https://seans.tedeshi.ru/auth?redirect_uri=seans%3A%2F%2Fauth%2Fcallback&state=<state>`
+   `https://seeans.ru/auth?redirect_uri=seans%3A%2F%2Fauth%2Fcallback&state=<state>`
 2. Deep link `seans://auth/callback?access_token=&state=&token_type=bearer` (also accept missing `token_type`).
 3. Validate `state` matches in-memory pending login. On mismatch → error, no storage.
 4. Store JWT in Credential Manager (Rust command). `GET /api/auth/me` to hydrate user.
@@ -143,19 +143,19 @@ Rust commands: `save_token(token: String)`, `load_token() -> Option<String>`, `c
 
 ### Rooms (M10)
 
-- REST create/join as specified. WS `wss://api.seans.tedeshi.ru/ws/rooms/{code}?token=` (dev: `ws://localhost:8000/...`).
+- REST create/join as specified. WS `wss://api.seeans.ru/ws/rooms/{code}?token=` (dev: `ws://localhost:8000/...`).
 - Client→server: `join`, `heartbeat{position}`, `state{action,position}`, `sync_request`, `leave`.
 - Server→client: `room_state`, `state`, `member_joined`, `member_left`, `error`.
 - Rules: only host sends `state`; guests apply and heartbeat; host leave → server promotes; close 4001/4004 handled with UI copy.
 - `seans://room/{code}` enters as guest (or opens own room if host).
-- Share button copies `https://seans.tedeshi.ru/room/{code}`.
+- Share button copies `https://seeans.ru/room/{code}`.
 - Pure `roomReducer` unit-tested.
 
 ### Updater + AV (M11)
 
 - `tauri-plugin-updater` + `tauri-plugin-process`.
 - Check on startup + every 6h + manual button. Download in background; apply on «Перезапустить» or exit. Player never blocked.
-- Endpoints: use Tauri updater JSON endpoint (document placeholder `https://seans.tedeshi.ru/updates/{{target}}/{{current_version}}` — configurable in tauri.conf).
+- Endpoints: use Tauri updater JSON endpoint (document placeholder `https://seeans.ru/updates/{{target}}/{{current_version}}` — configurable in tauri.conf).
 - AV checklist `docs/av-checklist.md`: no UPX/Themida; no runtime fetch of code/DLL; VersionInfo present; no `%TEMP%` execution; no process injection; Authenticode-ready PE; Defender smoke notes.
 
 ### Unit tests (Vitest)

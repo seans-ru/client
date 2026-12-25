@@ -25,6 +25,9 @@
   display: flex;
   flex-direction: column;
   background: transparent;
+  /* Overlay transport height; refined from JS (the progressive hint row
+     changes it). Popups float just above the transport strip. */
+  --player-transport-h: 78px;
 }
 
 .player-video-area {
@@ -33,6 +36,21 @@
   min-height: 0;
   background: transparent;
   cursor: pointer;
+}
+
+/* Idle-hide chrome (docs/compose/spec/clean-screen.md): driven by
+   ctx.ui.setChromeHidden -> class on the surface root. Fade via opacity;
+   visibility flips after the fade so focus never sits on hidden buttons. */
+.player-chrome-hidden .player-transport {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.25s ease-in-out,
+    visibility 0s linear 0.25s;
+}
+
+.player-chrome-hidden .player-video-area {
+  cursor: none;
 }
 
 /* Frame-stream surface: mpv pixels arrive here; chrome overlays in DOM. */
@@ -44,6 +62,10 @@
   display: block;
   background: #000;
 }
+
+.player-pip-suspended .player-video-canvas { visibility: hidden; }
+.player-pip-suspended .player-overlay-layer { display: none; }
+.player-pip-suspended .player-video-area { cursor: default; }
 
 .player-video-area-status {
   cursor: default;
@@ -67,15 +89,28 @@
 
 /* ------------------------------------------------------------- transport */
 
+/* Overlay strip at the bottom of the video area (was a flex row below it):
+   hiding it leaves no empty band and the video never resizes. */
+.player-transport-anchor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 4; /* above the frame canvas, below the popup layer */
+}
+
 .player-transport {
-  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
   padding: var(--space-2) var(--space-4) var(--space-3);
-  background: var(--bg-elevated);
-  border-top: 1px solid var(--border);
+  background: transparent;
   color: var(--ink);
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity 0.25s ease-in-out,
+    visibility 0s;
 }
 
 .player-transport-hint {
@@ -222,7 +257,8 @@
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 0;
+  /* Just above the overlay transport (measured in JS). */
+  bottom: var(--player-transport-h, 79px);
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -358,6 +394,44 @@
   margin: 0;
   color: var(--ink-muted);
   font-size: var(--text-sm);
+}
+
+/* ------------------------------------------------------------- equalizer */
+
+.eq-bands {
+  display: flex;
+  justify-content: space-between;
+  gap: 2px;
+  padding: var(--space-2) 0 var(--space-1);
+}
+
+.eq-band {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.eq-band input[type="range"] {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 16px;
+  height: 96px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.eq-band-label,
+.eq-band-value {
+  font-size: 9px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  user-select: none;
 }
 
 /* --------------------------------------------------------------- sidecar */

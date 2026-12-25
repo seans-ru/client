@@ -25,7 +25,7 @@ import {
 } from "../../design/primitives";
 import { formatBytes } from "../../lib/format";
 import { ROUTES } from "../../lib/routeResolver";
-import { openPlayer } from "../player/playerNav";
+import { openPlayerTarget } from "../player/playerNav";
 import {
   fileBaseName,
   filterReadyFiles,
@@ -123,7 +123,7 @@ function ActiveTaskChip({
 }) {
   return (
     <div className="library-task">
-      <Badge tone="neutral">{task.stage || task.status}</Badge>
+      <Badge tone="neutral">{formatLibraryStatus(task.stage || task.status)}</Badge>
       <span className="hint">
         {Math.round(task.progress_pct)}% · {formatBytes(task.speed_bps)}/s
       </span>
@@ -203,7 +203,15 @@ function LibraryItemCard({
                 variant="primary"
                 size="sm"
                 onClick={() =>
-                  openPlayer(continueFile.id, { startAt: resumeAt })
+                  openPlayerTarget(
+                    {
+                      mediaId: media.id,
+                      legacyFileId: continueFile.id,
+                      season: continueFile.season ?? null,
+                      episode: continueFile.episode ?? null,
+                    },
+                    { startAt: resumeAt },
+                  )
                 }
               >
                 {resumeAt != null ? "Продолжить просмотр" : "Смотреть"}
@@ -213,7 +221,17 @@ function LibraryItemCard({
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => openPlayer(nextFile.id, { startAt: null })}
+                onClick={() =>
+                  openPlayerTarget(
+                    {
+                      mediaId: media.id,
+                      legacyFileId: nextFile.id,
+                      season: nextFile.season ?? null,
+                      episode: nextFile.episode ?? null,
+                    },
+                    { startAt: null },
+                  )
+                }
               >
                 К следующей серии
               </Button>
